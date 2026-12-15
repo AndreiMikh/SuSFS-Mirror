@@ -10,9 +10,6 @@ on:
         default: all
         options:
           - all
-          - kernel-4.9
-          - kernel-4.14
-          - kernel-4.19
           - gki-android14-5.15
           - gki-android14-6.1
           - gki-android14-6.1-dev
@@ -20,12 +17,12 @@ on:
           - gki-android15-6.6-dev
           - gki-android16-6.12
           - gki-android16-6.12-dev
-      # Toggle ZIP Packaging For the Selected Branch(es)
+      # Toggle Zip Packaging For the Selected Branch(es)
       package:
-        description: "Package the Selected Branch(es) into a ZIP"
+        description: "Package the Selected Branch(es) into a Zip"
         type: boolean
         default: true
-  # Automatic Run Every 6 Hours (Full Mirror, No ZIP)
+  # Automatic Run Every 6 Hours (Full Mirror, No Zip)
   schedule:
     - cron: "0 */6 * * *"
 # Allow the Workflow to Push to this Repository
@@ -92,8 +89,8 @@ jobs:
             echo "└─ 🎉 Branch '$BRANCH' Synchronized"
           fi
 
-      # Package Selected Branch(es) Into ZIP Files
-      - name: Package ZIP
+      # Package Selected Branch(es) into Zip Files
+      - name: Package Zip
         if: env.PACKAGE == 'true'
         run: |
           set -Eeuo pipefail
@@ -107,7 +104,7 @@ jobs:
             BRANCHES="$BRANCH"
           fi
 
-          # Create One ZIP Per Branch, Replacing Slashes in File Names
+          # Create One Zip Per Branch, Replacing Slashes in File Names
           for b in $BRANCHES; do
             name="susfs4ksu-${b//\//-}"
             echo "└─ 📦 Packaging $b"
@@ -118,8 +115,8 @@ jobs:
           
           ls -lh dist
 
-      # Upload ZIP Files as a Workflow Artifact
-      - name: Upload ZIP
+      # Upload Zip Files as a Workflow Artifact
+      - name: Upload Zip
         if: env.PACKAGE == 'true'
         uses: actions/upload-artifact@v4
         with:
