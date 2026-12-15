@@ -1,22 +1,22 @@
-name: Mirror Gitlab SuSFS For KernelSU
+name: Mirror GitLab SuSFS For KernelSU
 on:
-  # Manual Run With Branch Selection and ZIP Option
+  # Manual Run With Branch Selection and Zip Option
   workflow_dispatch:
     inputs:
-      # Choose a Single Branch Or Mirror Everything
+      # Choose a Single Branch or Mirror Everything
       branch:
-        description: "Branch to Update (or 'ALL' for Every Branch and Tag)"
+        description: "Branch to Update (or 'All' For Every Branch and Tag)"
         type: choice
-        default: all
+        default: All
         options:
-          - all
-          - gki-android14-5.15
-          - gki-android14-6.1
-          - gki-android14-6.1-dev
-          - gki-android15-6.6
-          - gki-android15-6.6-dev
-          - gki-android16-6.12
-          - gki-android16-6.12-dev
+          - All
+          - Android14-5.15
+          - Android14-6.1
+          - Android14-6.1-Dev
+          - Android15-6.6
+          - Android15-6.6-Dev
+          - Android16-6.12
+          - Android16-6.12-Dev
       # Toggle Zip Packaging For the Selected Branch(es)
       package:
         description: "Package the Selected Branch(es) into a Zip"
@@ -34,20 +34,45 @@ concurrency:
   cancel-in-progress: false
 env:
   # Scheduled Runs have No Inputs, so they Fall Back to a Full Mirror Without Zipping
-  BRANCH: ${{ inputs.branch || 'all' }}
+  BRANCH: ${{ inputs.branch || 'All' }}
   PACKAGE: ${{ inputs.package || 'false' }}
+  MIRRORDIR: SuSFS-Mirror.git
 jobs:
   mirror:
     runs-on: ubuntu-latest
     steps:
+      # Map Input Name to the Real GitLab Branch Name
+      - name: Resolve Branch Name
+        run: |
+          set -Eeuo pipefail
+          case "$BRANCH" in
+            All)                REAL="all" ;;
+            Android14-5.15)     REAL="gki-android14-5.15" ;;
+            Android14-6.1)      REAL="gki-android14-6.1" ;;
+            Android14-6.1-Dev)  REAL="gki-android14-6.1-dev" ;;
+            Android15-6.6)      REAL="gki-android15-6.6" ;;
+            Android15-6.6-Dev)  REAL="gki-android15-6.6-dev" ;;
+            Android16-6.12)     REAL="gki-android16-6.12" ;;
+            Android16-6.12-Dev) REAL="gki-android16-6.12-dev" ;;
+            *)
+            
+              echo "::error::Unknown Branch Selection '$BRANCH'"
+              exit 1
+              ;;
+              
+          esac
+          
+          echo "ACTUALBRANCH=$REAL" >> "$GITHUB_ENV"
+          echo "└─ 🗺️ '$BRANCH' → '$REAL'"
+
       # Restore Cached Git Mirror to Speed up Fetching
       - name: Restore Git Cache
         uses: actions/cache/restore@v6
         with:
-          path: susfs4ksu.git
-          key: susfs4ksu-mirror-${{ runner.os }}
+          path: ${{ env.MIRRORDIR }}
+          key: susfs-mirror-${{ runner.os }}-${{ github.run_id }}
           restore-keys: |
-            susfs4ksu-mirror-
+            susfs-mirror-${{ runner.os }}-
 
       # Fetch Updates From Gitlab and Push Selected Branch (or All Branches and Tags)
       - name: Mirror GitLab Repository
@@ -58,20 +83,20 @@ jobs:
 
           # Source and Target Repositories
           SOURCE="https://gitlab.com/simonpunk/susfs4ksu.git"
-          TARGET="https://x-access-token:${GH_TOKEN}@github.com/AndreiMikh/susfs4ksu.git"
-          GIT="git --git-dir=susfs4ksu.git"
+          TARGET="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          GIT="git --git-dir=$MIRRORDIR"
 
           # Clone on First Run, Otherwise Update the Cached Mirror
-          if [[ ! -d "susfs4ksu.git/objects" ]]; then
+          if [[ ! -d "$MIRRORDIR/objects" ]]; then
             echo "└─ ⚙️ Initializing Mirror Repository"
-            git clone --mirror "$SOURCE" susfs4ksu.git
+            git clone --mirror "$SOURCE" "$MIRRORDIR"
           else
-            echo "└─ ♻️ Reusing Cached Mirror Repository"
+            echo "└─ ♻️ Re-Using Cached Mirror Repository"
             $GIT remote set-url origin "$SOURCE"
             $GIT fetch --prune origin
           fi
 
-          if [[ "$BRANCH" == "all" ]]; then
+          if [[ "$ACTUALBRANCH" == "all" ]]; then
             # Push Every Branch and Tag
             $GIT push "$TARGET" \
               '+refs/heads/*:refs/heads/*' \
@@ -79,14 +104,14 @@ jobs:
             echo "└─ 🎉 SuSFS Branches and Tags Synchronized"
           else
             # Stop if the Selected Branch is Missing on Gitlab
-            if ! $GIT show-ref --verify --quiet "refs/heads/$BRANCH"; then
-              echo "::error::Branch '$BRANCH' Does Not Exist on GitLab"
+            if ! $GIT show-ref --verify --quiet "refs/heads/$ACTUALBRANCH"; then
+              echo "::error::Branch '$ACTUALBRANCH' Does Not Exist on GitLab"
               exit 1
             fi
-            
+
             # Push Only the Selected Branch
-            $GIT push "$TARGET" "+refs/heads/$BRANCH:refs/heads/$BRANCH"
-            echo "└─ 🎉 Branch '$BRANCH' Synchronized"
+            $GIT push "$TARGET" "+refs/heads/$ACTUALBRANCH:refs/heads/$ACTUALBRANCH"
+            echo "└─ 🎉 Branch '$BRANCH' ($ACTUALBRANCH) Synchronized"
           fi
 
       # Package Selected Branch(es) into Zip Files
@@ -94,33 +119,33 @@ jobs:
         if: env.PACKAGE == 'true'
         run: |
           set -Eeuo pipefail
-          GIT="git --git-dir=susfs4ksu.git"
+          GIT="git --git-dir=$MIRRORDIR"
           mkdir -p dist
 
           # Build the Branch List (All Branches or the Selected One)
-          if [[ "$BRANCH" == "all" ]]; then
+          if [[ "$ACTUALBRANCH" == "all" ]]; then
             BRANCHES="$($GIT for-each-ref --format='%(refname:short)' refs/heads)"
           else
-            BRANCHES="$BRANCH"
+            BRANCHES="$ACTUALBRANCH"
           fi
 
           # Create One Zip Per Branch, Replacing Slashes in File Names
           for b in $BRANCHES; do
-            name="susfs4ksu-${b//\//-}"
+            name="SuSFS-Mirror-${b//\//-}"
             echo "└─ 📦 Packaging $b"
             $GIT archive --format=zip --prefix="${name}/" \
               -o "dist/${name}.zip" "refs/heads/$b"
               
           done
-          
+
           ls -lh dist
 
       # Upload Zip Files as a Workflow Artifact
       - name: Upload Zip
         if: env.PACKAGE == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: susfs4ksu-${{ env.BRANCH }}
+          name: SuSFS-Mirror-${{ env.BRANCH }}
           path: dist/*.zip
           if-no-files-found: error
 
@@ -129,5 +154,6 @@ jobs:
         if: success()
         uses: actions/cache/save@v6
         with:
-          path: susfs4ksu.git
-          key: susfs4ksu-mirror-${{ runner.os }}
+          path: ${{ env.MIRRORDIR }}
+          key: susfs-mirror-${{ runner.os }}-${{ github.run_id }}
+          
