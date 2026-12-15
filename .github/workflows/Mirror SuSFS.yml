@@ -28,21 +28,17 @@ on:
   # Automatic Run Every 6 Hours (Full Mirror, No ZIP)
   schedule:
     - cron: "0 */6 * * *"
-
 # Allow the Workflow to Push to this Repository
 permissions:
   contents: write
-
 # Prevent Overlapping Runs and Let Running Jobs Finish
 concurrency:
   group: susfs-mirror
   cancel-in-progress: false
-
 env:
   # Scheduled Runs have No Inputs, so they Fall Back to a Full Mirror Without Zipping
   BRANCH: ${{ inputs.branch || 'all' }}
   PACKAGE: ${{ inputs.package || 'false' }}
-
 jobs:
   mirror:
     runs-on: ubuntu-latest
@@ -83,13 +79,14 @@ jobs:
             $GIT push "$TARGET" \
               '+refs/heads/*:refs/heads/*' \
               '+refs/tags/*:refs/tags/*'
-            echo "└─ 🎉 SUSFS4KSU Branches and Tags Synchronized"
+            echo "└─ 🎉 SuSFS Branches and Tags Synchronized"
           else
             # Stop if the Selected Branch is Missing on Gitlab
             if ! $GIT show-ref --verify --quiet "refs/heads/$BRANCH"; then
               echo "::error::Branch '$BRANCH' Does Not Exist on GitLab"
               exit 1
             fi
+            
             # Push Only the Selected Branch
             $GIT push "$TARGET" "+refs/heads/$BRANCH:refs/heads/$BRANCH"
             echo "└─ 🎉 Branch '$BRANCH' Synchronized"
@@ -116,7 +113,9 @@ jobs:
             echo "└─ 📦 Packaging $b"
             $GIT archive --format=zip --prefix="${name}/" \
               -o "dist/${name}.zip" "refs/heads/$b"
+              
           done
+          
           ls -lh dist
 
       # Upload ZIP Files as a Workflow Artifact
