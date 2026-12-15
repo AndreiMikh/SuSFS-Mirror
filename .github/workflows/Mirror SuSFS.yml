@@ -145,7 +145,7 @@ jobs:
         if: env.PACKAGE == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: SuSFS-Mirror-${{ env.BRANCH }}
+          name: SuSFS-Mirror-${{ inputs.branch }}
           path: dist/*.zip
           if-no-files-found: error
 
