@@ -1,8 +1,8 @@
 diff --git a/kernel/Kbuild b/kernel/Kbuild
-index 349662b..46faa78 100644
+index 349662b..8578cdf 100644
 --- a/kernel/Kbuild
 +++ b/kernel/Kbuild
-@@ -6,20 +6,14 @@ kernelsu-objs += feature/mount_hide.o
+@@ -6,20 +6,13 @@ kernelsu-objs += feature/mount_hide.o
  kernelsu-objs += feature/sulog.o
  kernelsu-objs += feature/sucompat.o
  
@@ -11,7 +11,6 @@ index 349662b..46faa78 100644
 -kernelsu-objs += hook/syscall_event_bridge.o
 -kernelsu-objs += hook/syscall_hook_manager.o
 -kernelsu-objs += hook/tp_marker.o
-+# Nova: arch patch_memory is still needed by feature/mount_hide.c (ksu_patch_text)
  ifeq ($(CONFIG_ARM64),y)
  kernelsu-objs += hook/arm64/patch_memory.o
 -kernelsu-objs += hook/arm64/syscall_hook.o
@@ -24,7 +23,7 @@ index 349662b..46faa78 100644
  endif
  
  kernelsu-objs += infra/file_wrapper.o
-@@ -84,9 +78,6 @@ endif
+@@ -84,9 +77,6 @@ endif
  ifeq ($(CONFIG_KSU_DEBUG),y)
  ccflags-y += -DCONFIG_KSU_DEBUG=1
  endif
@@ -35,17 +34,22 @@ index 349662b..46faa78 100644
  
  ifeq ($(CONFIG_KPM),y)
 diff --git a/kernel/Kconfig b/kernel/Kconfig
-index 61253b8..b406e88 100644
+index 61253b8..0ad3b91 100644
 --- a/kernel/Kconfig
 +++ b/kernel/Kconfig
-@@ -2,7 +2,6 @@ menu "KernelSU"
+@@ -2,11 +2,10 @@ menu "KernelSU"
  
  config KSU
  	tristate "KernelSU function support"
 -	depends on KPROBES && EXT4_FS
++	depends on EXT4_FS
  	default y
  	help
  	  Enable kernel-level root privileges on Android System.
+-	  Requires CONFIG_KPROBES for kernel hooking support.
+ 	  Requires CONFIG_EXT4_FS for `ext4_unregister_sysfs`.
+ 	  To compile as a module, choose M here: the
+ 	  module will be called kernelsu.
 @@ -53,12 +52,106 @@ config KSU_DISABLE_POLICY
  	  Escalation will always use the default full root profile, and
  	  non-root handling will follow the global umount policy only.
@@ -71,7 +75,7 @@ index 61253b8..b406e88 100644
 +	  - Allow hiding the user-defined path and all its sub-paths from various system calls.
 +	  - Use "add_sus_path_loop" instead of "add_sus_path" if the user-defined path is frequently modified.
 +	  - Use with cautious as it may cause performance loss and will be vulnerable to side channel attacks,
-+	    just disable this feature if it doesn't work for you or you don't need it at all.
++	  	just disable this feature if it doesn't work for you or you don't need it at all.
 +	  - Effective only on zygote/zygote_next spawned user app process that is marked with TIF_PROC_UMOUNTED.
 +
 +config KSU_SUSFS_SUS_MOUNT
@@ -178,24 +182,8 @@ index 05888d7..208e7f0 100644
 +endif
 +
  # Keep a new line here!! Because someone may append config
-diff --git a/kernel/build-all-x64.sh b/kernel/build-all-x64.sh
-index 15ea15f..860a07d 100755
---- a/kernel/build-all-x64.sh
-+++ b/kernel/build-all-x64.sh
-@@ -58,9 +58,9 @@ for i in "${!KMIS[@]}"; do
-     KDIR=/opt/ddk/kdir-x64/$base
- 
-     if [ "$base" == "android17-6.18" ]; then
--        make -C "$KDIR" "M=$MDIR" "MO=$ODIR" compile_commands.json modules CONFIG_KSU=m CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER=y
-+        make -C "$KDIR" "M=$MDIR" "MO=$ODIR" compile_commands.json modules CONFIG_KSU=m
-     else
--        make -C "$KDIR" "M=$ODIR" "src=$MDIR" compile_commands.json modules CONFIG_KSU=m CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER=y
-+        make -C "$KDIR" "M=$ODIR" "src=$MDIR" compile_commands.json modules CONFIG_KSU=m
-     fi
- 
-     export PATH="$ORIG_PATH"
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 5941f2d..b4b93d3 100644
+index 5941f2d..7e34da5 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
 @@ -6,6 +6,7 @@
@@ -206,17 +194,19 @@ index 5941f2d..b4b93d3 100644
  
  #include "policy/allowlist.h"
  #include "policy/app_profile.h"
-@@ -13,9 +14,6 @@
+@@ -13,17 +14,15 @@
  #include "klog.h" // IWYU pragma: keep
  #include "manager/manager_observer.h"
  #include "manager/throne_tracker.h"
 -#include "hook/syscall_event_bridge.h"
 -#include "hook/syscall_hook_manager.h"
 -#include "hook/lsm_hook.h"
++#include "hook/setuid_hook.h"
  #include "runtime/ksud.h"
  #include "runtime/ksud_boot.h"
  #include "feature/sulog.h"
-@@ -23,7 +21,6 @@
++#include "feature/sucompat.h"
+ #include "supercall/supercall.h"
  #include "ksu.h"
  #include "infra/file_wrapper.h"
  #include "selinux/selinux.h"
@@ -224,12 +214,8 @@ index 5941f2d..b4b93d3 100644
  #include "feature/adb_root.h"
  #include "feature/selinux_hide.h"
  #include "feature/avc_spoof.h"
-@@ -32,16 +29,10 @@
- #include "feature/module_blacklist.h"
- #include "infra/symbol_resolver.h"
+@@ -34,14 +33,6 @@
  #include "preinit/preinit.h"
-+#include "hook/setuid_hook.h"
-+#include "feature/sucompat.h"
  #include "extension/extension.h"
  
 -#if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
@@ -292,22 +278,14 @@ index 5941f2d..b4b93d3 100644
  #ifdef CONFIG_KSU_DEBUG
      pr_alert("*************************************************************");
      pr_alert("**     NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE    **");
-@@ -137,6 +100,7 @@ int __init kernelsu_init(void)
-     pr_alert("**     NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE    **");
-     pr_alert("*************************************************************");
- #endif
-+
-     if (allow_shell) {
-         pr_alert("shell is allowed at init!");
-     }
-@@ -161,89 +125,50 @@ int __init kernelsu_init(void)
+@@ -161,69 +124,42 @@ int __init kernelsu_init(void)
          ksu_spoof_version(spoof_release, spoof_version);
      }
  
 -    ksu_syscall_hook_init();
 +#ifdef CONFIG_KSU_SUSFS
 +    susfs_init();
-+#endif // #ifdef KSU_SUSFS
++#endif // #ifdef CONFIG_KSU_SUSFS
  
      ksu_feature_init();
 -    ksu_sulog_init();
@@ -318,54 +296,58 @@ index 5941f2d..b4b93d3 100644
 -    ksu_shell_su_adb_only_init();
  
      ksu_supercalls_init();
-     ksu_app_profile_init();
-     ksu_extension_init();
-     ksu_extension_register_all();
- 
+-    ksu_app_profile_init();
+-    ksu_extension_init();
+-    ksu_extension_register_all();
+-
 -    if (ksu_late_loaded) {
 -        pr_info("late load mode, skipping kprobe hooks\n");
--
+ 
 -        apply_kernelsu_rules();
 -        cache_sid();
 -        setup_ksu_cred();
--
++    ksu_sucompat_init();
+ 
 -        // Grant current process (ksud late-load) root
 -        // with KSU SELinux domain before enforcing SELinux, so it
 -        // can continue to access /data/app etc. after enforcement.
 -        escape_to_root_for_init();
--
++    ksu_setuid_hook_init();
+ 
 -        ksu_allowlist_init();
 -        ksu_load_allow_list();
 -        ksu_dynamic_manager_load();
-+    ksu_sucompat_init();
- 
+-
 -        ksu_stop_ksud_execve_hook();
 -        ksu_syscall_hook_manager_init();
-+    ksu_setuid_hook_init();
++    ksu_sulog_init();
  
 -        ksu_throne_tracker_init();
 -        ksu_observer_init();
 -        ksu_file_wrapper_init();
--
++    ksu_adb_root_init();
+ 
 -        ksu_boot_completed = true;
 -        track_throne(false);
-+    ksu_sulog_init();
++    ksu_selinux_hide_init();
  
 -        ksu_avc_spoof_late_init();
 -        ksu_feature_apply_forced();
 -        ksu_extension_apply_forced();
-+    ksu_adb_root_init();
++    ksu_avc_spoof_init();
  
 -        if (!getenforce()) {
 -            pr_info("Permissive SELinux, enforcing\n");
 -            setenforce(true);
 -        }
-+    ksu_selinux_hide_init();
-+    ksu_avc_spoof_init();
++    ksu_shell_su_adb_only_init();
  
 -    } else {
 -        ksu_syscall_hook_manager_init();
-+    ksu_shell_su_adb_only_init();
++    ksu_extension_init();
++    ksu_extension_register_all();
++    // Must run after register_all(); see ksu_extension_apply_forced().
++    ksu_extension_apply_forced();
  
 -        ksu_allowlist_init();
 +    ksu_allowlist_init();
@@ -383,13 +365,9 @@ index 5941f2d..b4b93d3 100644
 -    }
 +    ksu_file_wrapper_init();
  
--#ifdef MODULE
--#ifndef CONFIG_KSU_DEBUG
--    kobject_del(&THIS_MODULE->mkobj.kobj);
--#endif
--#endif
-     return 0;
- }
+ #ifdef MODULE
+ #ifndef CONFIG_KSU_DEBUG
+@@ -235,15 +171,11 @@ int __init kernelsu_init(void)
  
  void __exit kernelsu_exit(void)
  {
@@ -408,14 +386,31 @@ index 5941f2d..b4b93d3 100644
  
      // Wait for any in-flight RCU readers (e.g. handler traversing allow_list)
      synchronize_rcu();
-@@ -258,7 +183,6 @@ void __exit kernelsu_exit(void)
+@@ -256,13 +188,23 @@ void __exit kernelsu_exit(void)
+     ksu_allowlist_exit();
+ 
      ksu_shell_su_adb_only_exit();
++
      ksu_avc_spoof_exit();
++
      ksu_selinux_hide_exit();
 -    ksu_lsm_hook_exit();
++
++    ksu_sucompat_exit();
++
++    ksu_setuid_hook_exit();
++
      ksu_adb_root_exit();
++
      ksu_sulog_exit();
++
      ksu_feature_exit();
++
+     ksu_module_blacklist_exit();
++
+     ksu_extension_exit();
+ 
+     put_cred(ksu_cred);
 diff --git a/kernel/feature/adb_root.c b/kernel/feature/adb_root.c
 index 5945bd1..3535ab2 100644
 --- a/kernel/feature/adb_root.c
@@ -2608,14 +2603,16 @@ index 003f86b..7e54f85 100644
  
  void __exit ksu_sucompat_exit()
 diff --git a/kernel/feature/sucompat.h b/kernel/feature/sucompat.h
-index 5e2cfe1..f2f1f3f 100644
+index 5e2cfe1..d9a14a6 100644
 --- a/kernel/feature/sucompat.h
 +++ b/kernel/feature/sucompat.h
-@@ -3,15 +3,15 @@
+@@ -3,15 +3,17 @@
  #include <asm/ptrace.h>
  #include <linux/types.h>
  
 -extern bool ksu_su_compat_enabled;
++struct filename;
++
 +extern struct static_key_true ksu_su_compat_enabled;
  
  void ksu_sucompat_init(void);
@@ -2635,1148 +2632,23 @@ index 5e2cfe1..f2f1f3f 100644
 -#endif
 +#endif
 \ No newline at end of file
-diff --git a/kernel/hook/arm64/syscall_hook.c b/kernel/hook/arm64/syscall_hook.c
-deleted file mode 100644
-index f8d052c..0000000
---- a/kernel/hook/arm64/syscall_hook.c
-+++ /dev/null
-@@ -1,256 +0,0 @@
--#ifdef __aarch64__
--
--#include "../syscall_hook.h"
--
--#include <linux/kallsyms.h>
--#include <linux/mutex.h>
--#include <asm/cacheflush.h>
--#include "infra/symbol_resolver.h"
--#include "../patch_memory.h"
--#include "arch.h"
--#include "klog.h" // IWYU pragma: keep
--
--syscall_fn_t *ksu_syscall_table = NULL;
--int ksu_dispatcher_nr = -1;
--
--// Hook registration table — read with READ_ONCE from tracepoint/dispatcher
--// context, written with WRITE_ONCE from init/exit context.
--static ksu_syscall_hook_fn syscall_hooks[__NR_syscalls];
--
--// Track all hooked syscall entries for restoration.
--// Protected by hooked_entries_lock.
--struct syscall_hook_entry {
--    int nr;
--    syscall_fn_t orig;
--};
--
--static DEFINE_MUTEX(hooked_entries_lock);
--static struct syscall_hook_entry hooked_entries[16];
--static int hooked_count = 0;
--
--static int patch_syscall_table(int nr, syscall_fn_t fn)
--{
--    if (ksu_syscall_table == NULL)
--        return -ENOENT;
--    if (nr < 0 || nr >= __NR_syscalls)
--        return -EINVAL;
--
--    pr_info("patch syscall %d, 0x%lx -> 0x%lx\n", nr, (unsigned long)READ_ONCE(ksu_syscall_table[nr]),
--            (unsigned long)fn);
--
--    if (ksu_patch_text(&ksu_syscall_table[nr], &fn, sizeof(fn), KSU_PATCH_TEXT_FLUSH_DCACHE)) {
--        pr_err("patch syscall %d failed\n", nr);
--        return -EIO;
--    }
--
--    return 0;
--}
--
--// Direct syscall table patching: overwrite syscall_table[nr] with fn,
--// save original to *old, and record for restoration at module exit.
--void ksu_syscall_table_hook(int nr, syscall_fn_t fn, syscall_fn_t *old)
--{
--    if (ksu_syscall_table == NULL)
--        return;
--    if (nr < 0 || nr >= __NR_syscalls) {
--        pr_info("invalid nr: %d\n", nr);
--        return;
--    }
--
--    mutex_lock(&hooked_entries_lock);
--
--    syscall_fn_t orig = READ_ONCE(ksu_syscall_table[nr]);
--    if (old)
--        *old = orig;
--
--    // Record for later restoration
--    int i;
--    bool found = false;
--    for (i = 0; i < hooked_count; i++) {
--        if (hooked_entries[i].nr == nr) {
--            found = true;
--            break;
--        }
--    }
--    if (!found) {
--        if (hooked_count < ARRAY_SIZE(hooked_entries)) {
--            hooked_entries[hooked_count].nr = nr;
--            hooked_entries[hooked_count].orig = orig;
--            hooked_count++;
--        } else {
--            pr_warn("hooked_entries full, cannot track syscall %d for restoration\n", nr);
--        }
--    }
--
--    patch_syscall_table(nr, fn);
--
--    mutex_unlock(&hooked_entries_lock);
--}
--
--// Restore syscall_table[nr] to its original value and remove from tracking list.
--void ksu_syscall_table_unhook(int nr)
--{
--    int i;
--
--    if (ksu_syscall_table == NULL)
--        return;
--    if (nr < 0 || nr >= __NR_syscalls)
--        return;
--
--    mutex_lock(&hooked_entries_lock);
--
--    for (i = 0; i < hooked_count; i++) {
--        if (hooked_entries[i].nr == nr) {
--            patch_syscall_table(nr, hooked_entries[i].orig);
--            // Remove entry by swapping with last
--            hooked_entries[i] = hooked_entries[--hooked_count];
--            mutex_unlock(&hooked_entries_lock);
--            pr_info("unhooked syscall %d\n", nr);
--            return;
--        }
--    }
--
--    mutex_unlock(&hooked_entries_lock);
--    pr_warn("syscall %d not found in hooked entries\n", nr);
--}
--
--static int __init ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
--{
--    unsigned long ni_syscall;
--    int i, count = 0;
--
--    if (!ksu_syscall_table || max_slots <= 0)
--        return 0;
--
--    ni_syscall = (unsigned long)ksu_resolve_symbol_for_functable_hook("__arm64_sys_ni_syscall");
--
--    pr_info("sys_ni_syscall: 0x%lx\n", ni_syscall);
--
--    if (!ni_syscall)
--        return 0;
--
--    for (i = 0; i < __NR_syscalls && count < max_slots; i++) {
--        if ((unsigned long)ksu_syscall_table[i] == ni_syscall) {
--            out_slots[count++] = i;
--            pr_info("ni_syscall %d: %d\n", count, i);
--        }
--    }
--
--    return count;
--}
--
--// Unified dispatcher: reads original NR from x8, dispatches to handler.
--// Validates that syscallno matches our dispatcher slot (i.e. we redirected it),
--// otherwise it's a spurious call — return -ENOSYS.
--static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
--{
--    if (regs->syscallno != ksu_dispatcher_nr)
--        return -ENOSYS;
--
--    int orig_nr = (int)PT_REGS_ORIG_SYSCALL(regs);
--
--    if (regs->syscallno == orig_nr)
--        return -ENOSYS;
--
--    // Restore registers to original state before dispatching
--    ((struct pt_regs *)regs)->syscallno = orig_nr;
--    PT_REGS_ORIG_SYSCALL((struct pt_regs *)regs) = orig_nr;
--
--    if (likely(orig_nr >= 0 && orig_nr < __NR_syscalls)) {
--        ksu_syscall_hook_fn fn = READ_ONCE(syscall_hooks[orig_nr]);
--        if (likely(fn))
--            return fn(orig_nr, regs);
--    }
--
--    return -ENOSYS;
--}
--
--// Register a handler into the dispatcher's routing table.
--// Does not modify the syscall table — the dispatcher slot is shared by all hooks.
--int ksu_register_syscall_hook(int nr, ksu_syscall_hook_fn fn)
--{
--    if (nr < 0 || nr >= __NR_syscalls)
--        return -EINVAL;
--    if (READ_ONCE(syscall_hooks[nr])) {
--        pr_warn("syscall hook for nr=%d already registered, skip\n", nr);
--        return -EEXIST;
--    }
--    WRITE_ONCE(syscall_hooks[nr], fn);
--    pr_info("registered syscall hook for nr=%d\n", nr);
--    return 0;
--}
--
--// Remove a handler from the dispatcher's routing table.
--// The syscall table is not touched — only the dispatcher stops routing this nr.
--void ksu_unregister_syscall_hook(int nr)
--{
--    if (nr < 0 || nr >= __NR_syscalls)
--        return;
--    WRITE_ONCE(syscall_hooks[nr], NULL);
--    pr_info("unregistered syscall hook for nr=%d\n", nr);
--}
--
--bool ksu_has_syscall_hook(int nr)
--{
--    if (nr < 0 || nr >= __NR_syscalls)
--        return false;
--    return READ_ONCE(syscall_hooks[nr]) != NULL;
--}
--
--void __init ksu_syscall_hook_init(void)
--{
--    int ni_slot;
--
--    memset(syscall_hooks, 0, sizeof(syscall_hooks));
--
--    ksu_syscall_table = (syscall_fn_t *)ksu_resolve_symbol_for_functable_hook("sys_call_table");
--    pr_info("sys_call_table=0x%lx", (unsigned long)ksu_syscall_table);
--
--    if (!ksu_syscall_table)
--        return;
--
--    // Find one ni_syscall slot for the dispatcher
--    if (ksu_find_ni_syscall_slots(&ni_slot, 1) < 1) {
--        pr_err("failed to find ni_syscall slot for dispatcher\n");
--        return;
--    }
--
--    ksu_dispatcher_nr = ni_slot;
--    ksu_syscall_table_hook(ksu_dispatcher_nr, (syscall_fn_t)ksu_syscall_dispatcher, NULL);
--    pr_info("dispatcher installed at slot %d\n", ksu_dispatcher_nr);
--}
--
--void __exit ksu_syscall_hook_exit(void)
--{
--    int i;
--
--    if (!ksu_syscall_table)
--        goto clear_state;
--
--    // First, restore all patched syscall table entries while the dispatcher
--    // and hook table are still intact, so in-flight syscalls see valid state.
--    mutex_lock(&hooked_entries_lock);
--    for (i = 0; i < hooked_count; i++) {
--        int nr = hooked_entries[i].nr;
--        syscall_fn_t orig = hooked_entries[i].orig;
--
--        pr_info("restore syscall %d to 0x%lx\n", nr, (unsigned long)orig);
--        if (ksu_patch_text(&ksu_syscall_table[nr], &orig, sizeof(orig), KSU_PATCH_TEXT_FLUSH_DCACHE)) {
--            pr_err("restore syscall %d failed\n", nr);
--        }
--    }
--    hooked_count = 0;
--    mutex_unlock(&hooked_entries_lock);
--
--clear_state:
--    // Now that the syscall table is restored, clear internal state.
--    // At this point the tracepoint is already unregistered and synchronized
--    // (done by ksu_syscall_hook_manager_exit before calling us), so no new
--    // dispatches will occur.
--    memset(syscall_hooks, 0, sizeof(syscall_hooks));
--    ksu_dispatcher_nr = -1;
--
--    pr_info("all syscall hooks restored\n");
--}
--
--#endif /* __aarch64__ */
-diff --git a/kernel/hook/lsm_hook.c b/kernel/hook/lsm_hook.c
-deleted file mode 100644
-index 4598c6b..0000000
---- a/kernel/hook/lsm_hook.c
-+++ /dev/null
-@@ -1,475 +0,0 @@
--#include <linux/compiler.h>
--#include <linux/errno.h>
--#include <linux/kallsyms.h>
--#include <linux/kernel.h>
--#include <linux/lsm_hooks.h>
--#include <linux/mutex.h>
--#include <linux/rcupdate.h>
--#include <linux/string.h>
--
--#include "infra/symbol_resolver.h"
--#include "hook/lsm_hook.h"
--#include "hook/patch_memory.h"
--#include "klog.h" // IWYU pragma: keep
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
--#include "linux/static_call.h"
--#endif
--struct ksu_lsm_hook_entry {
--    struct ksu_lsm_hook *hook;
--};
--
--static DEFINE_MUTEX(ksu_lsm_hook_lock);
--static struct ksu_lsm_hook_entry ksu_lsm_hook_entries[16];
--static int ksu_lsm_hook_count;
--
--static bool ksu_lsm_hook_is_tracked(struct ksu_lsm_hook *hook)
--{
--    int i;
--
--    for (i = 0; i < ksu_lsm_hook_count; i++) {
--        if (ksu_lsm_hook_entries[i].hook == hook)
--            return true;
--    }
--
--    return false;
--}
--
--static int ksu_lsm_hook_track(struct ksu_lsm_hook *hook)
--{
--    if (ksu_lsm_hook_is_tracked(hook))
--        return 0;
--
--    if (ksu_lsm_hook_count >= ARRAY_SIZE(ksu_lsm_hook_entries)) {
--        pr_err("lsm_hook: tracking table full, cannot record %s\n", hook->head_name ?: "unknown");
--        return -ENOSPC;
--    }
--
--    ksu_lsm_hook_entries[ksu_lsm_hook_count++].hook = hook;
--    return 0;
--}
--
--static void ksu_lsm_hook_untrack(struct ksu_lsm_hook *hook)
--{
--    int i;
--
--    for (i = 0; i < ksu_lsm_hook_count; i++) {
--        if (ksu_lsm_hook_entries[i].hook != hook)
--            continue;
--
--        ksu_lsm_hook_entries[i] = ksu_lsm_hook_entries[--ksu_lsm_hook_count];
--        return;
--    }
--}
--
--static int ksu_lsm_hook_patch_slot(void **slot, void *value)
--{
--    void *patched = value;
--    int ret;
--
--    ret = ksu_patch_text(slot, &patched, sizeof(patched), KSU_PATCH_TEXT_FLUSH_DCACHE);
--    if (!ret)
--        smp_wmb();
--
--    return ret;
--}
--
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
--typedef void (*ksu_static_call_update_t)(struct static_call_key *key, void *tramp, void *func);
--
--static int ksu_lsm_hook_update_scall(struct lsm_static_call *scall, void *value)
--{
--    __static_call_update(scall->key, scall->trampoline, value);
--    smp_wmb();
--    return 0;
--}
--#endif
--
--int ksu_lsm_hook(struct ksu_lsm_hook *hook)
--{
--    int ret = 0;
--    struct security_hook_list *entry;
--    void *target;
--    const char *target_name;
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
--    static unsigned long scalls_addr = 0;
--    struct lsm_static_call *scalls = NULL;
--    static size_t scalls_count = 0;
--    static u32 lsm_max_cnt = 5;
--    struct security_hook_list *selected_entry = NULL;
--    struct lsm_static_call *selected_scall = NULL;
--    void **selected_slot = NULL;
--    void *selected_origin = NULL;
--    size_t i;
--#else
--    unsigned long heads_addr;
--    struct hlist_head *head;
--    struct security_hook_list *selected_entry = NULL;
--    void **selected_slot = NULL;
--    void *selected_origin = NULL;
--#endif
--
--    if (!hook || !hook->replacement)
--        return -EINVAL;
--
--    mutex_lock(&ksu_lsm_hook_lock);
--
--    if (hook->entry) {
--        ret = -EALREADY;
--        goto out_unlock;
--    }
--
--    target_name = hook->target_name;
--    if (!target_name) {
--        pr_err("lsm_hook: hook %s: target_name is required\n", hook->head_name ?: "unknown");
--        ret = -EINVAL;
--        goto out_unlock;
--    }
--
--    target = hook->original;
--    if (!target)
--        target = ksu_resolve_symbol_for_functable_hook(target_name);
--    if (!target) {
--        pr_err("lsm_hook: failed to resolve target for %s\n", hook->head_name ?: "unknown");
--        ret = -ENOENT;
--        goto out_unlock;
--    }
--    pr_info("target: 0x%lx %pSb\n", (unsigned long)target, target);
--
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
--    if (!scalls_addr) {
--        scalls_addr = find_kernel_symbol_exact("static_calls_table");
--    }
--    if (!scalls_addr) {
--        pr_err("lsm_hook: failed to resolve static_calls_table\n");
--        ret = -ENOSYS;
--        goto out_unlock;
--    }
--
--    if (scalls_count == 0) {
--        unsigned long sym_size = sizeof(struct lsm_static_calls_table);
--        u32 lsm_active_cnt = 5;
--        if (!kallsyms_lookup_size_offset(scalls_addr, &sym_size, NULL)) {
--            pr_err("failed to get size\n");
--        }
--        unsigned long addr = find_kernel_symbol_exact("lsm_active_cnt");
--        if (!addr) {
--            pr_err("failed to get lsm_active_cnt\n");
--        } else {
--            lsm_active_cnt = *(u32 *)addr;
--        }
--        pr_info("lsm_active_cnt = %d\n", lsm_active_cnt);
--        if (lsm_active_cnt == 0 || lsm_active_cnt > 20) {
--            pr_err("invalid lsm_active_cnt\n");
--        } else {
--            lsm_max_cnt = lsm_active_cnt;
--            if (sym_size % (lsm_active_cnt * sizeof(struct lsm_static_call)) != 0) {
--                pr_warn("invalid struct size\n");
--            }
--            scalls_count = sym_size / sizeof(struct lsm_static_call);
--            pr_info("scalls_count = %zu\n", scalls_count);
--        }
--    }
--
--    if (scalls_count == 0) {
--        pr_err("no scalls_count found!\n");
--        ret = -ENOSYS;
--        goto out_unlock;
--    }
--
--    scalls = (struct lsm_static_call *)scalls_addr;
--    for (i = 0; i < scalls_count; i++) {
--        struct lsm_static_call *scall = &scalls[i];
--        void **slot;
--        void *current_origin;
--
--        entry = READ_ONCE(scall->hl);
--        if (!entry)
--            continue;
--
--        slot = (void **)((char *)entry + hook->hook_offset);
--        current_origin = READ_ONCE(*slot);
--
--        int j;
--        for (j = 0; j < ksu_lsm_hook_count; j++) {
--            if (ksu_lsm_hook_entries[j].hook->replacement == current_origin) {
--                current_origin = ksu_lsm_hook_entries[j].hook->original;
--                break;
--            }
--        }
--
--        if (current_origin == hook->replacement) {
--            ret = -EALREADY;
--            goto out_unlock;
--        }
--
--        if (current_origin != target) {
--            continue;
--        }
--
--        pr_info("found slot %ld orig %pSb\n", i, current_origin);
--
--        if (!hook->offset) {
--            selected_entry = entry;
--            selected_scall = scall;
--            selected_slot = slot;
--            selected_origin = current_origin;
--        } else {
--            size_t hook_idx = (i / lsm_max_cnt + hook->offset) * lsm_max_cnt;
--            if (hook_idx >= scalls_count) {
--                pr_err("last lsm hook reached\n");
--                ret = -EINVAL;
--                goto out_unlock;
--            }
--            scall = &scalls[hook_idx];
--            entry = READ_ONCE(scall->hl);
--            if (entry) {
--                slot = (void **)((char *)entry + hook->hook_offset);
--                current_origin = READ_ONCE(*slot);
--            } else {
--                current_origin = NULL;
--            }
--            pr_info("found real slot %ld orig %pSb\n", i, current_origin);
--
--            if (current_origin == hook->replacement) {
--                ret = -EALREADY;
--                goto out_unlock;
--            }
--            selected_entry = entry;
--            selected_scall = scall;
--            selected_slot = slot;
--            selected_origin = current_origin;
--        }
--        break;
--    }
--
--    if (!selected_scall) {
--        pr_err("lsm_hook: target %s not found in head %s\n", target_name, hook->head_name ?: "unknown");
--        ret = -ENOENT;
--        goto out_unlock;
--    }
--
--    ret = ksu_lsm_hook_track(hook);
--    if (ret) {
--        pr_err("lsm_hook: too many hooks to track: %d\n", ret);
--        goto out_unlock;
--    }
--
--    if (ksu_lsm_hook_patch_slot(selected_slot, hook->replacement)) {
--        pr_err("lsm_hook: failed to patch %s\n", hook->head_name ?: "unknown");
--        ret = -EFAULT;
--        goto out_untrack;
--    }
--
--    if (ksu_lsm_hook_update_scall(selected_scall, hook->replacement)) {
--        if (ksu_lsm_hook_patch_slot(selected_slot, selected_origin)) {
--            pr_err("lsm_hook: failed to roll back %s after static call update failure\n", hook->head_name ?: "unknown");
--        }
--        ret = -EFAULT;
--        goto out_untrack;
--    }
--
--    if (!selected_origin)
--        static_branch_enable(selected_scall->active);
--
--    hook->entry = selected_entry;
--    hook->scall = selected_scall;
--    hook->original = selected_origin;
--    pr_info("lsm_hook: patched %s hook slot %px from %px to %px\n", hook->head_name ?: "unknown", selected_slot,
--            selected_origin, hook->replacement);
--#else
--    heads_addr = find_kernel_symbol_exact("security_hook_heads");
--    if (!heads_addr) {
--        pr_err("lsm_hook: failed to resolve security_hook_heads\n");
--        ret = -ENOENT;
--        goto out_unlock;
--    }
--    unsigned long heads_size = sizeof(struct security_hook_heads);
--    if (!kallsyms_lookup_size_offset(heads_addr, &heads_size, NULL)) {
--        pr_warn("lookup head size failed");
--    }
--
--    head = (struct hlist_head *)heads_addr;
--    struct hlist_head *head_end = (struct hlist_head *)(heads_addr + heads_size);
--    pr_info("heads_addr 0x%lx head_offset 0x%lx heads_size %ld hook_offset 0x%lx\n", (unsigned long)heads_addr,
--            hook->head_offset, heads_size, hook->hook_offset);
--
--    for (; head < head_end; head++) {
--        hlist_for_each_entry (entry, head, list) {
--            void **slot = (void **)((char *)entry + hook->hook_offset);
--            void *current_origin = READ_ONCE(*slot);
--            int j;
--            for (j = 0; j < ksu_lsm_hook_count; j++) {
--                if (ksu_lsm_hook_entries[j].hook->replacement == current_origin) {
--                    current_origin = ksu_lsm_hook_entries[j].hook->original;
--                    break;
--                }
--            }
--            if (current_origin == hook->replacement) {
--                ret = -EALREADY;
--                goto out_unlock;
--            }
--            if (current_origin == target) {
--                pr_info("found %s (target %s) at head offset %ld (provided %ld)\n", hook->head_name, hook->target_name,
--                        (unsigned long)head - heads_addr, hook->head_offset);
--                selected_entry = entry;
--                selected_slot = slot;
--                selected_origin = current_origin;
--                break;
--            }
--        }
--        if (selected_entry) {
--            if (hook->offset) {
--                head += hook->offset;
--                if (head < (struct hlist_head *)heads_addr || head >= head_end) {
--                    pr_err("invalid offset\n");
--                    ret = -EINVAL;
--                    goto out_unlock;
--                }
--                // just check if already hooked
--                hlist_for_each_entry (entry, head, list) {
--                    void **slot = (void **)((char *)entry + hook->hook_offset);
--                    void *current_origin = READ_ONCE(*slot);
--                    if (current_origin == hook->replacement) {
--                        ret = -EALREADY;
--                        goto out_unlock;
--                    }
--                }
--                if (head->first) {
--                    selected_entry = hlist_entry(head->first, struct security_hook_list, list);
--                    selected_slot = (void **)((char *)selected_entry + hook->hook_offset);
--                    selected_origin = *selected_slot;
--                } else {
--                    selected_entry = &hook->list;
--                    hook->list.head = head;
--                    hook->list.list.next = NULL;
--                    hook->list.list.pprev = &head->first;
--                    hook->list.lsm = "ksu";
--                    *(void **)((char *)selected_entry + hook->hook_offset) = hook->replacement;
--                    selected_slot = (void **)&head->first;
--                    selected_origin = NULL;
--                }
--            }
--            break;
--        }
--    }
--
--    if (!selected_entry) {
--        pr_err("lsm_hook: target %s not found in head %s\n", target_name, hook->head_name ?: "unknown");
--        ret = -ENOENT;
--        goto out_unlock;
--    }
--
--    ret = ksu_lsm_hook_track(hook);
--    if (ret) {
--        pr_err("lsm_hook: too many hooks to track: %d\n", ret);
--        goto out_unlock;
--    }
--
--    if (selected_origin) {
--        pr_info("patch func addr\n");
--        ret = ksu_lsm_hook_patch_slot(selected_slot, hook->replacement);
--    } else {
--        pr_info("patch head->first\n");
--        ret = ksu_lsm_hook_patch_slot(selected_slot, &hook->list);
--    }
--
--    if (ret) {
--        pr_err("lsm_hook: failed to patch %s\n", hook->head_name ?: "unknown");
--        ret = -EFAULT;
--        goto out_untrack;
--    }
--
--    hook->entry = selected_entry;
--    hook->original = selected_origin;
--    pr_info("lsm_hook: patched %s hook slot %px from %px to %px\n", hook->head_name ?: "unknown", selected_slot,
--            selected_origin, hook->replacement);
--#endif
--    goto out_unlock;
--out_untrack:
--    ksu_lsm_hook_untrack(hook);
--
--out_unlock:
--    mutex_unlock(&ksu_lsm_hook_lock);
--    return ret;
--}
--
--void ksu_lsm_unhook(struct ksu_lsm_hook *hook)
--{
--    void **slot;
--    mutex_lock(&ksu_lsm_hook_lock);
--
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
--    if (!hook->entry || !hook->scall) {
--#else
--    if (!hook->entry) {
--#endif
--        mutex_unlock(&ksu_lsm_hook_lock);
--        return;
--    }
--
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
--    slot = (void **)((char *)hook->entry + hook->hook_offset);
--#else
--    if (hook->entry == &hook->list) {
--        slot = (void **)&hook->list.head->first;
--        pr_info("unhook patch head->first\n");
--    } else {
--        slot = (void **)((char *)hook->entry + hook->hook_offset);
--        pr_info("unhook patch slot\n");
--    }
--#endif
--    if (ksu_lsm_hook_patch_slot(slot, hook->original)) {
--        pr_err("lsm_hook: failed to restore %s\n", hook->head_name ?: "unknown");
--        mutex_unlock(&ksu_lsm_hook_lock);
--        return;
--    }
--
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
--    if (ksu_lsm_hook_update_scall(hook->scall, hook->original)) {
--        if (ksu_lsm_hook_patch_slot(slot, hook->replacement))
--            pr_err("lsm_hook: failed to reapply %s after static call restore failure\n", hook->head_name ?: "unknown");
--        mutex_unlock(&ksu_lsm_hook_lock);
--        return;
--    }
--#endif
--
--    synchronize_rcu();
--    pr_info("lsm_hook: restored %s hook slot %px to %px\n", hook->head_name ?: "unknown", slot, hook->original);
--    ksu_lsm_hook_untrack(hook);
--    hook->entry = NULL;
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
--    hook->scall = NULL;
--#endif
--    mutex_unlock(&ksu_lsm_hook_lock);
--}
--
--int ksu_register_lsm_hook(struct ksu_lsm_hook *hook)
--{
--    return ksu_lsm_hook(hook);
--}
--
--void ksu_unregister_lsm_hook(struct ksu_lsm_hook *hook)
--{
--    ksu_lsm_unhook(hook);
--}
--
--void __init ksu_lsm_hook_init(void)
--{
--    pr_info("lsm_hook: init, tracked hooks=%d\n", READ_ONCE(ksu_lsm_hook_count));
--}
--
--void __exit ksu_lsm_hook_exit(void)
--{
--    struct ksu_lsm_hook *hooks[ARRAY_SIZE(ksu_lsm_hook_entries)];
--    int count;
--    int i;
--
--    mutex_lock(&ksu_lsm_hook_lock);
--    count = ksu_lsm_hook_count;
--    for (i = 0; i < count; i++)
--        hooks[i] = ksu_lsm_hook_entries[i].hook;
--    mutex_unlock(&ksu_lsm_hook_lock);
--
--    for (i = count - 1; i >= 0; i--)
--        ksu_lsm_unhook(hooks[i]);
--}
-diff --git a/kernel/hook/lsm_hook.h b/kernel/hook/lsm_hook.h
-deleted file mode 100644
-index 7389578..0000000
---- a/kernel/hook/lsm_hook.h
-+++ /dev/null
-@@ -1,84 +0,0 @@
--#ifndef __KSU_H_LSM_HOOK
--#define __KSU_H_LSM_HOOK
--
--#include <linux/lsm_hooks.h>
--#include <linux/stddef.h>
--#include <linux/version.h>
--
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
--#define KSU_LSM_HOOK_HEADS_TYPE struct lsm_static_calls_table
--#else
--#define KSU_LSM_HOOK_HEADS_TYPE struct security_hook_heads
--#endif
--
--struct ksu_lsm_hook {
--    const char *head_name;
--    const char *target_name;
--    size_t head_offset;
--    size_t hook_offset;
--    void *replacement;
--    void *original;
--    struct security_hook_list *entry;
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
--    struct lsm_static_call *scall;
--#else
--    struct security_hook_list list;
--#endif
--    // the offset from target_name to the real hook target
--    // for example, we'd like to hook task_free, but no target_name can be found
--    // (because none of lsm hook it), then we can find task_alloc and set offset
--    // to 1
--    int offset;
--};
--
--// clang-format off
--#define KSU_LSM_HOOK_INIT(member, target_symbol, replacement_fn, off)                                                  \
--    {                                                                                                                  \
--        .head_name = #member,                                                                                          \
--        .target_name = target_symbol,                                                                                  \
--        .head_offset = offsetof(KSU_LSM_HOOK_HEADS_TYPE, member),                                                      \
--        .hook_offset = offsetof(struct security_hook_list, hook.member),                                               \
--        .replacement = (void *)(replacement_fn),                                                                       \
--        .offset = off,                                                                                                 \
--    }
--// clang-format on
--
--// This API implements runtime patching of existing LSM hook slots. It is a
--// workaround for out-of-tree modules, not the normal LSM registration path via
--// security_add_hooks(). The security framework does not expose a dedicated
--// runtime lock for security_hook_heads mutations; callers rely on KernelSU's
--// internal serialization plus text patching / RCU synchronization in the
--// implementation to keep replacement and restoration coherent.
--
--// --- Direct LSM hook patching API (hook/unhook) ---
--// Replace the hook function in security_hook_heads[@head_name] that currently
--// points to @target_name with @replacement.
--// Saves the original handler into hook->original and records the patched entry
--// for restoration by ksu_lsm_unhook() or the global ksu_lsm_hook_exit().
--int ksu_lsm_hook(struct ksu_lsm_hook *hook);
--
--// Restore the LSM hook entry previously patched by ksu_lsm_hook() back to the
--// original handler saved in hook->original, and remove it from global tracking.
--void ksu_lsm_unhook(struct ksu_lsm_hook *hook);
--
--// --- BPF LSM chaining API (register/unregister) ---
--// Register a handler by replacing the BPF LSM implementation for this hook.
--// If hook->target_name is NULL, the target symbol defaults to "bpf_lsm_<hook>".
--// The replacement can call hook->original to run the original BPF LSM handler
--// after KernelSU-specific logic.
--int ksu_register_lsm_hook(struct ksu_lsm_hook *hook);
--
--// Undo ksu_register_lsm_hook() and restore the original BPF LSM handler.
--void ksu_unregister_lsm_hook(struct ksu_lsm_hook *hook);
--
--// --- Global lifecycle for tracked hooks ---
--// Initialize the internal tracking state used by hook/unhook and
--// register/unregister. Safe to call more than once.
--void ksu_lsm_hook_init(void);
--
--// Restore all currently tracked LSM hooks in reverse order and clear the
--// internal registry. Call this from module exit to avoid leaving patched LSM
--// hook slots behind.
--void ksu_lsm_hook_exit(void);
--
--#endif
-diff --git a/kernel/hook/riscv64/syscall_hook.c b/kernel/hook/riscv64/syscall_hook.c
-deleted file mode 100644
-index 1eaf2cd..0000000
---- a/kernel/hook/riscv64/syscall_hook.c
-+++ /dev/null
-@@ -1,255 +0,0 @@
--/* SPDX-License-Identifier: GPL-2.0-only */
--#if defined(__riscv)
--
--#include "../syscall_hook.h"
--
--#include <linux/kallsyms.h>
--#include <linux/mutex.h>
--#include <asm/cacheflush.h>
--#include <asm/unistd.h>
--#include "infra/symbol_resolver.h"
--#include "../patch_memory.h"
--#include "arch.h"
--#include "klog.h" // IWYU pragma: keep
--#include "syscall_regs.h"
--
--syscall_fn_t *ksu_syscall_table = NULL;
--int ksu_dispatcher_nr = -1;
--
--// Hook registration table: read with READ_ONCE from tracepoint/dispatcher
--// context, written with WRITE_ONCE from init/exit context.
--static ksu_syscall_hook_fn syscall_hooks[__NR_syscalls];
--
--// Track all hooked syscall entries for restoration.
--// Protected by hooked_entries_lock.
--struct syscall_hook_entry {
--    int nr;
--    syscall_fn_t orig;
--};
--
--static DEFINE_MUTEX(hooked_entries_lock);
--static struct syscall_hook_entry hooked_entries[16];
--static int hooked_count = 0;
--
--static int patch_syscall_table(int nr, syscall_fn_t fn)
--{
--    if (ksu_syscall_table == NULL)
--        return -ENOENT;
--    if (nr < 0 || nr >= __NR_syscalls)
--        return -EINVAL;
--
--    pr_info("patch syscall %d, 0x%lx -> 0x%lx\n", nr, (unsigned long)READ_ONCE(ksu_syscall_table[nr]),
--            (unsigned long)fn);
--
--    if (ksu_patch_text(&ksu_syscall_table[nr], &fn, sizeof(fn), KSU_PATCH_TEXT_FLUSH_DCACHE)) {
--        pr_err("patch syscall %d failed\n", nr);
--        return -EIO;
--    }
--
--    return 0;
--}
--
--// Direct syscall table patching: overwrite syscall_table[nr] with fn,
--// save original to *old, and record for restoration at module exit.
--void ksu_syscall_table_hook(int nr, syscall_fn_t fn, syscall_fn_t *old)
--{
--    if (ksu_syscall_table == NULL)
--        return;
--    if (nr < 0 || nr >= __NR_syscalls) {
--        pr_info("invalid nr: %d\n", nr);
--        return;
--    }
--
--    mutex_lock(&hooked_entries_lock);
--
--    syscall_fn_t orig = READ_ONCE(ksu_syscall_table[nr]);
--    if (old)
--        *old = orig;
--
--    // Record for later restoration
--    int i;
--    bool found = false;
--    for (i = 0; i < hooked_count; i++) {
--        if (hooked_entries[i].nr == nr) {
--            found = true;
--            break;
--        }
--    }
--    if (!found) {
--        if (hooked_count < ARRAY_SIZE(hooked_entries)) {
--            hooked_entries[hooked_count].nr = nr;
--            hooked_entries[hooked_count].orig = orig;
--            hooked_count++;
--        } else {
--            pr_warn("hooked_entries full, cannot track syscall %d for restoration\n", nr);
--        }
--    }
--
--    patch_syscall_table(nr, fn);
--
--    mutex_unlock(&hooked_entries_lock);
--}
--
--// Restore syscall_table[nr] to its original value and remove from tracking list.
--void ksu_syscall_table_unhook(int nr)
--{
--    int i;
--
--    if (ksu_syscall_table == NULL)
--        return;
--    if (nr < 0 || nr >= __NR_syscalls)
--        return;
--
--    mutex_lock(&hooked_entries_lock);
--
--    for (i = 0; i < hooked_count; i++) {
--        if (hooked_entries[i].nr == nr) {
--            patch_syscall_table(nr, hooked_entries[i].orig);
--            // Remove entry by swapping with last
--            hooked_entries[i] = hooked_entries[--hooked_count];
--            mutex_unlock(&hooked_entries_lock);
--            pr_info("unhooked syscall %d\n", nr);
--            return;
--        }
--    }
--
--    mutex_unlock(&hooked_entries_lock);
--    pr_warn("syscall %d not found in hooked entries\n", nr);
--}
--
--static int __init ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
--{
--    unsigned long ni_syscall;
--    int i, count = 0;
--
--    if (!ksu_syscall_table || max_slots <= 0)
--        return 0;
--
--    ni_syscall = (unsigned long)ksu_resolve_symbol_for_functable_hook("__riscv_sys_ni_syscall");
--
--    pr_info("sys_ni_syscall: 0x%lx\n", ni_syscall);
--
--    if (!ni_syscall)
--        return 0;
--
--    for (i = 0; i < __NR_syscalls && count < max_slots; i++) {
--        if ((unsigned long)ksu_syscall_table[i] == ni_syscall) {
--            out_slots[count++] = i;
--            pr_info("ni_syscall %d: %d\n", count, i);
--        }
--    }
--
--    return count;
--}
--
--/* The tracepoint saves the original NR in the return slot a0 and redirects
-- * a7. Argument zero remains in orig_a0, just as for a normal RISC-V syscall.
-- */
--static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
--{
--    /* Restore the trap state before the real handler (and signal restart)
--     * sees it. Do not use a user argument register as scratch storage.
--     */
--    int orig_nr = ksu_riscv_restore_syscall((struct pt_regs *)regs, ksu_dispatcher_nr, __NR_syscalls);
--    if (orig_nr < 0)
--        return orig_nr;
--
--    if (likely(orig_nr >= 0 && orig_nr < __NR_syscalls)) {
--        ksu_syscall_hook_fn fn = READ_ONCE(syscall_hooks[orig_nr]);
--        if (likely(fn))
--            return fn(orig_nr, regs);
--    }
--
--    /* A hook may have been removed after sys_enter selected this dispatcher. */
--    return ksu_syscall_table[orig_nr](regs);
--}
--
--// Register a handler into the dispatcher's routing table.
--// Does not modify the syscall table; the dispatcher slot is shared by all hooks.
--int ksu_register_syscall_hook(int nr, ksu_syscall_hook_fn fn)
--{
--    if (nr < 0 || nr >= __NR_syscalls)
--        return -EINVAL;
--    if (READ_ONCE(syscall_hooks[nr])) {
--        pr_warn("syscall hook for nr=%d already registered, skip\n", nr);
--        return -EEXIST;
--    }
--    WRITE_ONCE(syscall_hooks[nr], fn);
--    pr_info("registered syscall hook for nr=%d\n", nr);
--    return 0;
--}
--
--// Remove a handler from the dispatcher's routing table.
--// The syscall table is not touched — only the dispatcher stops routing this nr.
--void ksu_unregister_syscall_hook(int nr)
--{
--    if (nr < 0 || nr >= __NR_syscalls)
--        return;
--    WRITE_ONCE(syscall_hooks[nr], NULL);
--    pr_info("unregistered syscall hook for nr=%d\n", nr);
--}
--
--bool ksu_has_syscall_hook(int nr)
--{
--    if (nr < 0 || nr >= __NR_syscalls)
--        return false;
--    return READ_ONCE(syscall_hooks[nr]) != NULL;
--}
--
--void __init ksu_syscall_hook_init(void)
--{
--    int ni_slot;
--
--    memset(syscall_hooks, 0, sizeof(syscall_hooks));
--
--    ksu_syscall_table = (syscall_fn_t *)ksu_resolve_symbol_for_functable_hook("sys_call_table");
--    pr_info("sys_call_table=0x%lx", (unsigned long)ksu_syscall_table);
--
--    if (!ksu_syscall_table)
--        return;
--
--    // Find one ni_syscall slot for the dispatcher
--    if (ksu_find_ni_syscall_slots(&ni_slot, 1) < 1) {
--        pr_err("failed to find ni_syscall slot for dispatcher\n");
--        return;
--    }
--
--    ksu_dispatcher_nr = ni_slot;
--    ksu_syscall_table_hook(ksu_dispatcher_nr, ksu_syscall_dispatcher, NULL);
--    pr_info("dispatcher installed at slot %d\n", ksu_dispatcher_nr);
--}
--
--void __exit ksu_syscall_hook_exit(void)
--{
--    int i;
--
--    if (!ksu_syscall_table)
--        goto clear_state;
--
--    // First, restore all patched syscall table entries while the dispatcher
--    // and hook table are still intact, so in-flight syscalls see valid state.
--    mutex_lock(&hooked_entries_lock);
--    for (i = 0; i < hooked_count; i++) {
--        int nr = hooked_entries[i].nr;
--        syscall_fn_t orig = hooked_entries[i].orig;
--
--        pr_info("restore syscall %d to 0x%lx\n", nr, (unsigned long)orig);
--        if (ksu_patch_text(&ksu_syscall_table[nr], &orig, sizeof(orig), KSU_PATCH_TEXT_FLUSH_DCACHE)) {
--            pr_err("restore syscall %d failed\n", nr);
--        }
--    }
--    hooked_count = 0;
--    mutex_unlock(&hooked_entries_lock);
--
--clear_state:
--    // Now that the syscall table is restored, clear internal state.
--    // At this point the tracepoint is already unregistered and synchronized
--    // (done by ksu_syscall_hook_manager_exit before calling us), so no new
--    // dispatches will occur.
--    memset(syscall_hooks, 0, sizeof(syscall_hooks));
--    ksu_dispatcher_nr = -1;
--
--    pr_info("all syscall hooks restored\n");
--}
--
--#endif /* __riscv */
-diff --git a/kernel/hook/riscv64/syscall_regs.h b/kernel/hook/riscv64/syscall_regs.h
-deleted file mode 100644
-index fceefcd..0000000
---- a/kernel/hook/riscv64/syscall_regs.h
-+++ /dev/null
-@@ -1,26 +0,0 @@
--/* SPDX-License-Identifier: GPL-2.0-only */
--#ifndef __KSU_RISCV64_SYSCALL_REGS_H
--#define __KSU_RISCV64_SYSCALL_REGS_H
--
--#include <linux/errno.h>
--#include <asm/ptrace.h>
--
--static inline void ksu_riscv_redirect_syscall(struct pt_regs *regs, long nr, int dispatcher)
--{
--    regs->a0 = nr;
--    regs->a7 = dispatcher;
--}
--
--static inline int ksu_riscv_restore_syscall(struct pt_regs *regs, int dispatcher, unsigned int count)
--{
--    long nr = (long)regs->a0;
--
--    if (dispatcher < 0 || (unsigned int)dispatcher >= count || regs->a7 != (unsigned long)dispatcher || nr < 0 ||
--        nr >= count || nr == dispatcher)
--        return -ENOSYS;
--    regs->a7 = nr;
--    regs->a0 = -ENOSYS;
--    return (int)nr;
--}
--
--#endif
 diff --git a/kernel/hook/setuid_hook.c b/kernel/hook/setuid_hook.c
-index e2a816a..8cdf6e2 100644
+index e2a816a..30093ba 100644
 --- a/kernel/hook/setuid_hook.c
 +++ b/kernel/hook/setuid_hook.c
-@@ -11,6 +11,8 @@
+@@ -11,44 +11,152 @@
  #include <linux/types.h>
  #include <linux/uaccess.h>
  #include <linux/uidgid.h>
++#include <linux/workqueue.h>
 +#include <linux/susfs_def.h>
-+#include "selinux/selinux.h"
  
  #include "policy/allowlist.h"
  #include "hook/setuid_hook.h"
-@@ -18,39 +20,148 @@
+ #include "klog.h" // IWYU pragma: keep
  #include "manager/manager_identity.h"
- #include "infra/seccomp_cache.h"
+-#include "infra/seccomp_cache.h"
++#include "selinux/selinux.h"
  #include "supercall/supercall.h"
 -#include "hook/tp_marker.h"
  #include "feature/kernel_umount.h"
@@ -3785,19 +2657,27 @@ index e2a816a..8cdf6e2 100644
 -int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid)
 +extern u32 susfs_zygote_sid;
 +extern u32 susfs_zygote_next_sid;
++extern void disable_seccomp(void);
++
++#ifdef CONFIG_KSU_SUSFS
 +extern struct work_struct susfs_extra_works;
 +
 +static inline void ksu_handle_extra_susfs_work(void)
- {
--    // we rely on the fact that zygote always call setresuid(3) with same uids
++{
 +    if (work_pending(&susfs_extra_works))
 +        return;
 +
 +    schedule_work(&susfs_extra_works);
 +}
- 
--    if (unlikely(is_uid_manager(new_uid))) {
-+static int handle_zygote_setresuid(uid_t ruid) {
++#else
++static inline void ksu_handle_extra_susfs_work(void)
+ {
+-    // we rely on the fact that zygote always call setresuid(3) with same uids
++}
++#endif // #ifdef CONFIG_KSU_SUSFS
++
++static int handle_zygote_setresuid(uid_t ruid)
++{
 +    // Check if spawned process is isolated service first, and force to do umount if so
 +    if (is_isolated_process(ruid)) {
 +        susfs_set_current_proc_no_su();
@@ -3810,10 +2690,7 @@ index e2a816a..8cdf6e2 100644
 +    //   ksu manager.
 +    // - Disable seccomp restriction for KSU manager since running with "su" will disable seccomp anyway
 +    if (likely(ksu_is_manager_appid_valid()) && unlikely(is_uid_manager(ruid))) {
-         spin_lock_irq(&current->sighand->siglock);
-         ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
--        ksu_set_task_tracepoint_flag(current);
-         spin_unlock_irq(&current->sighand->siglock);
++        disable_seccomp();
 +        pr_info("install fd for manager: %d\n", ruid);
 +        ksu_install_fd();
 +        return 0;
@@ -3827,13 +2704,9 @@ index e2a816a..8cdf6e2 100644
 +        goto do_umount;
 +    }
 +
-+    // Keep __NR_reboot allowed through seccomp for root-allowed apps (Nova behavior)
++    // Disable seccomp restriction for root allowed apps since running with "su" will disable seccomp anyway
 +    if (ksu_is_allow_uid_for_current(ruid)) {
-+        if (current->seccomp.mode == SECCOMP_MODE_FILTER && current->seccomp.filter) {
-+            spin_lock_irq(&current->sighand->siglock);
-+            ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
-+            spin_unlock_irq(&current->sighand->siglock);
-+        }
++        disable_seccomp();
 +        return 0;
 +    }
 +
@@ -3852,8 +2725,14 @@ index e2a816a..8cdf6e2 100644
 +
 +    return 0;
 +}
-+
-+static int handle_zygote_next_setresuid(uid_t ruid) {
+ 
+-    if (unlikely(is_uid_manager(new_uid))) {
+-        spin_lock_irq(&current->sighand->siglock);
+-        ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
+-        ksu_set_task_tracepoint_flag(current);
+-        spin_unlock_irq(&current->sighand->siglock);
++static int handle_zygote_next_setresuid(uid_t ruid)
++{
 +    // Check if spawned process is isolated service first, and force to do umount if so
 +    if (is_isolated_process(ruid)) {
 +        susfs_set_current_proc_no_su();
@@ -3867,15 +2746,21 @@ index e2a816a..8cdf6e2 100644
 +    //   ksu manager.
 +    // - Disable seccomp restriction for KSU manager since running with "su" will disable seccomp anyway
 +    if (likely(ksu_is_manager_appid_valid()) && unlikely(is_uid_manager(ruid))) {
-+        spin_lock_irq(&current->sighand->siglock);
-+        ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
-+        spin_unlock_irq(&current->sighand->siglock);
++        disable_seccomp();
 +        pr_info("install fd for manager: %d\n", ruid);
          ksu_install_fd();
          return 0;
      }
  
 -    if (ksu_is_allow_uid_for_current(new_uid)) {
+-        if (current->seccomp.mode == SECCOMP_MODE_FILTER && current->seccomp.filter) {
+-            spin_lock_irq(&current->sighand->siglock);
+-            ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
+-            spin_unlock_irq(&current->sighand->siglock);
+-        }
+-        ksu_set_task_tracepoint_flag(current);
+-    } else {
+-        ksu_clear_task_tracepoint_flag_if_needed(current);
 +    // - Check if spawned process is normal user app and needs to be umounted
 +    // - Now app_profile for webview_zygote is available in KernelSU manager
 +    if (likely(is_appuid(ruid) && ksu_uid_should_umount(ruid))) {
@@ -3885,16 +2770,9 @@ index e2a816a..8cdf6e2 100644
 +        goto do_susfs_work;
 +    }
 +
-+    // Keep __NR_reboot allowed through seccomp for root-allowed apps (Nova behavior)
++    // Disable seccomp restriction for root allowed apps since running with "su" will disable seccomp anyway
 +    if (ksu_is_allow_uid_for_current(ruid)) {
-         if (current->seccomp.mode == SECCOMP_MODE_FILTER && current->seccomp.filter) {
-             spin_lock_irq(&current->sighand->siglock);
-             ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
-             spin_unlock_irq(&current->sighand->siglock);
-         }
--        ksu_set_task_tracepoint_flag(current);
--    } else {
--        ksu_clear_task_tracepoint_flag_if_needed(current);
++        disable_seccomp();
 +        return 0;
 +    }
 +
@@ -3922,7 +2800,7 @@ index e2a816a..8cdf6e2 100644
 +    if (cur_uid != 0)
 +        return 0;
 +
-+    // We only interest in process spwaned by zygote or zygote_next
++    // We only interest in process spawned by zygote or zygote_next
 +    if (susfs_is_sid_equal(current_cred(), susfs_zygote_sid))
 +        return handle_zygote_setresuid(ruid);
 +
@@ -3930,10 +2808,7 @@ index e2a816a..8cdf6e2 100644
 +        return handle_zygote_next_setresuid(ruid);
  
      return 0;
-+
  }
- 
- void __init ksu_setuid_hook_init(void)
 diff --git a/kernel/hook/setuid_hook.h b/kernel/hook/setuid_hook.h
 index 3a3dfea..b848623 100644
 --- a/kernel/hook/setuid_hook.h
@@ -3946,1065 +2821,6 @@ index 3a3dfea..b848623 100644
 -int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid);
 -
  #endif
-diff --git a/kernel/hook/syscall_event_bridge.c b/kernel/hook/syscall_event_bridge.c
-deleted file mode 100644
-index 50dd0bd..0000000
---- a/kernel/hook/syscall_event_bridge.c
-+++ /dev/null
-@@ -1,143 +0,0 @@
--#include "linux/compiler.h"
--#include "linux/cred.h"
--#include "linux/jump_label.h"
--#include "linux/printk.h"
--#include "selinux/selinux.h"
--#include <asm/syscall.h>
--#include <linux/fcntl.h>
--#include <linux/ptrace.h>
--#include <linux/static_key.h>
--
--#include "arch.h"
--#include "klog.h" // IWYU pragma: keep
--#include "hook/tp_marker.h"
--#include "feature/sucompat.h"
--#include "hook/setuid_hook.h"
--#include "policy/app_profile.h"
--#include "runtime/ksud.h"
--#include "sulog/event.h"
--#include "hook/syscall_hook.h"
--#include "hook/syscall_event_bridge.h"
--#include "feature/adb_root.h"
--#include "preinit/preinit.h"
--
--static int ksu_handle_init_mark_tracker(const char __user **filename_user)
--{
--    char path[64];
--    unsigned long addr;
--    const char __user *fn;
--    long ret;
--
--    if (unlikely(!filename_user))
--        return 0;
--
--    addr = untagged_addr((unsigned long)*filename_user);
--    fn = (const char __user *)addr;
--    ret = strncpy_from_user(path, fn, sizeof(path));
--    if (ret < 0)
--        return 0;
--
--    path[sizeof(path) - 1] = '\0';
--    if (unlikely(strcmp(path, KSUD_PATH) == 0)) {
--        escape_to_root_for_init();
--    } else if (likely(strstr(path, "/app_process") == NULL && strstr(path, "/adbd") == NULL &&
--                      strstr(path, "/stub_zygote") == NULL)) {
--        ksu_clear_task_tracepoint_flag_if_needed(current);
--    }
--
--    return 0;
--}
--
--long __nocfi ksu_hook_newfstatat(int orig_nr, const struct pt_regs *regs)
--{
--    if (!ksu_su_compat_enabled)
--        return ksu_syscall_table[orig_nr](regs);
--
--    return ksu_handle_stat_sucompat(orig_nr, (struct pt_regs *)regs);
--}
--
--long __nocfi ksu_hook_faccessat(int orig_nr, const struct pt_regs *regs)
--{
--    if (!ksu_su_compat_enabled)
--        return ksu_syscall_table[orig_nr](regs);
--
--    return ksu_handle_faccessat_sucompat(orig_nr, (struct pt_regs *)regs);
--}
--
--DEFINE_STATIC_KEY_TRUE(ksud_execve_key);
--
--void ksu_stop_ksud_execve_hook()
--{
--    static_branch_disable(&ksud_execve_key);
--}
--
--static long __nocfi ksu_hook_execve_common(int orig_nr, const struct pt_regs *regs, bool execveat)
--{
--    const char __user **filename_user =
--        execveat ? (const char __user **)&PT_REGS_PARM2(regs) : (const char __user **)&PT_REGS_SYSCALL_PARM1(regs);
--    const char __user *const __user *argv_user = execveat ? (const char __user *const __user *)PT_REGS_PARM3(regs) :
--                                                            (const char __user *const __user *)PT_REGS_PARM2(regs);
--    bool current_is_init = is_init(current_cred());
--    struct ksu_sulog_pending_event *pending_root_execve = NULL;
--    long ret;
--
--    if (static_branch_unlikely(&ksud_execve_key)) {
--        if (execveat) {
--            ksu_execveat_hook_ksud(regs);
--        } else {
--            ksu_execve_hook_ksud(regs);
--        }
--    }
--
--    /*
--     * Newer Android releases' init execs selinux_setup with execveat()
--     * rather than execve(). Only an AT_EMPTY_PATH exec of an fd has no
--     * path for preinit to swap.
--     */
--    if (unlikely(current->pid == 1) && (!execveat || !(PT_REGS_PARM5(regs) & AT_EMPTY_PATH)) &&
--        ksu_preinit_handle_execve(filename_user, argv_user, orig_nr, (struct pt_regs *)regs, &ret))
--        return ret;
--
--    if (current_euid().val == 0)
--        pending_root_execve = ksu_sulog_capture_root_execve(*filename_user, argv_user, GFP_KERNEL);
--
--    if (current->pid != 1 && current_is_init) {
--        ksu_handle_init_mark_tracker(filename_user);
--        ret = execveat ? ksu_adb_root_handle_execveat((struct pt_regs *)regs) :
--                         ksu_adb_root_handle_execve((struct pt_regs *)regs);
--        if (ret) {
--            pr_err("adb root failed: %ld\n", ret);
--        }
--    } else if (ksu_su_compat_enabled) {
--        ret = execveat ? ksu_handle_execveat_sucompat(filename_user, orig_nr, (struct pt_regs *)regs) :
--                         ksu_handle_execve_sucompat(filename_user, orig_nr, (struct pt_regs *)regs);
--        ksu_sulog_emit_pending(pending_root_execve, ret, GFP_KERNEL);
--        return ret;
--    }
--
--    ret = ksu_syscall_table[orig_nr](regs);
--    ksu_sulog_emit_pending(pending_root_execve, ret, GFP_KERNEL);
--    return ret;
--}
--
--long __nocfi ksu_hook_execve(int orig_nr, const struct pt_regs *regs)
--{
--    return ksu_hook_execve_common(orig_nr, regs, false);
--}
--
--long __nocfi ksu_hook_execveat(int orig_nr, const struct pt_regs *regs)
--{
--    return ksu_hook_execve_common(orig_nr, regs, true);
--}
--
--long __nocfi ksu_hook_setresuid(int orig_nr, const struct pt_regs *regs)
--{
--    uid_t old_uid = current_uid().val;
--    long ret = ksu_syscall_table[orig_nr](regs);
--
--    if (ret < 0)
--        return ret;
--
--    ksu_handle_setresuid(old_uid, current_uid().val);
--    return ret;
--}
-diff --git a/kernel/hook/syscall_event_bridge.h b/kernel/hook/syscall_event_bridge.h
-deleted file mode 100644
-index 3f069ba..0000000
---- a/kernel/hook/syscall_event_bridge.h
-+++ /dev/null
-@@ -1,15 +0,0 @@
--#ifndef __KSU_H_SYSCALL_EVENT_BRIDGE
--#define __KSU_H_SYSCALL_EVENT_BRIDGE
--
--#include <asm/ptrace.h>
--
--long ksu_hook_newfstatat(int orig_nr, const struct pt_regs *regs);
--long ksu_hook_faccessat(int orig_nr, const struct pt_regs *regs);
--long ksu_hook_execve(int orig_nr, const struct pt_regs *regs);
--long ksu_hook_execveat(int orig_nr, const struct pt_regs *regs);
--long ksu_hook_setresuid(int orig_nr, const struct pt_regs *regs);
--long ksu_hook_clone(int orig_nr, const struct pt_regs *regs);
--
--void ksu_stop_ksud_execve_hook(void);
--
--#endif // __KSU_H_SYSCALL_EVENT_BRIDGE
-diff --git a/kernel/hook/syscall_hook.h b/kernel/hook/syscall_hook.h
-deleted file mode 100644
-index d4921bf..0000000
---- a/kernel/hook/syscall_hook.h
-+++ /dev/null
-@@ -1,53 +0,0 @@
--#ifndef __KSU_H_KSU_SYSCALL_HOOK
--#define __KSU_H_KSU_SYSCALL_HOOK
--#include <asm/syscall.h>
--
--#if defined(__x86_64__)
--typedef sys_call_ptr_t syscall_fn_t;
--#elif defined(__riscv)
--typedef long (*syscall_fn_t)(const struct pt_regs *);
--#endif
--
--extern syscall_fn_t *ksu_syscall_table;
--
--// Dispatcher slot number in syscall table
--extern int ksu_dispatcher_nr;
--
--// Syscall hook handler type.
--// orig_nr: the original syscall number before redirection
--// regs: the original pt_regs from userspace
--// Handler is responsible for calling ksu_syscall_table[orig_nr](regs) if needed.
--typedef long (*ksu_syscall_hook_fn)(int orig_nr, const struct pt_regs *regs);
--
--// --- Dispatcher-based hook API (register/unregister) ---
--// Register a handler into the dispatcher's routing table for syscall @nr.
--// When a marked process invokes syscall @nr, the sys_enter tracepoint redirects
--// it to the unified dispatcher, which looks up @fn by @nr and calls it.
--// Does NOT modify the syscall table itself — the dispatcher slot is shared.
--// Returns 0 on success, -EEXIST if already registered, -EINVAL if nr invalid.
--int ksu_register_syscall_hook(int nr, ksu_syscall_hook_fn fn);
--
--// Remove a handler from the dispatcher's routing table for syscall @nr.
--// The syscall table is not touched — only the dispatcher stops routing @nr.
--void ksu_unregister_syscall_hook(int nr);
--
--// Check if a handler is registered in the dispatcher for syscall @nr.
--bool ksu_has_syscall_hook(int nr);
--
--// --- Direct syscall table patching API (hook/unhook) ---
--// Directly overwrite syscall_table[@nr] with @fn using fixmap + stop_machine.
--// Saves the original handler to *@old (if non-NULL) and records the entry
--// for restoration at module exit. Use this for boot-time hooks that replace
--// a real syscall entry (e.g. ksud hooking __NR_execve/__NR_read/__NR_fstat).
--void ksu_syscall_table_hook(int nr, syscall_fn_t fn, syscall_fn_t *old);
--
--// Restore syscall_table[@nr] to its original value recorded by
--// ksu_syscall_table_hook(), and remove the entry from the tracking list.
--// Use this to cleanly undo a direct hook when it is no longer needed
--// (e.g. ksud unhooking __NR_read after init.rc injection is done).
--void ksu_syscall_table_unhook(int nr);
--
--void ksu_syscall_hook_init(void);
--void ksu_syscall_hook_exit(void);
--
--#endif
-diff --git a/kernel/hook/syscall_hook_manager.c b/kernel/hook/syscall_hook_manager.c
-deleted file mode 100644
-index c11eb9d..0000000
---- a/kernel/hook/syscall_hook_manager.c
-+++ /dev/null
-@@ -1,185 +0,0 @@
--#include "linux/printk.h"
--#include <linux/spinlock.h>
--#include <linux/kprobes.h>
--#include <linux/tracepoint.h>
--#include <asm/syscall.h>
--#include <linux/ptrace.h>
--#include <linux/slab.h>
--#include <trace/events/syscalls.h>
--
--#include <linux/version.h>
--#include <linux/sched/task_stack.h>
--#include <linux/compat.h>
--
--#include "arch.h"
--#include "klog.h" // IWYU pragma: keep
--#include "hook/syscall_hook_manager.h"
--#include "hook/tp_marker.h"
--#include "feature/sucompat.h"
--#include "hook/setuid_hook.h"
--#include "hook/syscall_hook.h"
--#include "hook/syscall_event_bridge.h"
--#if defined(__riscv)
--#include "hook/riscv64/syscall_regs.h"
--#endif
--
--#ifdef CONFIG_KRETPROBES
--
--static struct kretprobe *init_kretprobe(const char *name, kretprobe_handler_t handler)
--{
--    struct kretprobe *rp = kzalloc(sizeof(struct kretprobe), GFP_KERNEL);
--    if (!rp)
--        return NULL;
--    rp->kp.symbol_name = name;
--    rp->handler = handler;
--    rp->data_size = 0;
--    rp->maxactive = 0;
--
--    int ret = register_kretprobe(rp);
--    pr_info("hook_manager: register_%s kretprobe: %d\n", name, ret);
--    if (ret) {
--        kfree(rp);
--        return NULL;
--    }
--
--    return rp;
--}
--
--static void destroy_kretprobe(struct kretprobe **rp_ptr)
--{
--    struct kretprobe *rp = *rp_ptr;
--    if (!rp)
--        return;
--    unregister_kretprobe(rp);
--    synchronize_rcu();
--    kfree(rp);
--    *rp_ptr = NULL;
--}
--
--static int syscall_regfunc_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
--{
--    unsigned long flags;
--    ksu_tp_marker_lock(&flags);
--    if (ksu_tp_marker_reg_count() < 1) {
--        // while install our tracepoint, mark our processes
--        ksu_mark_running_process_locked();
--    } else if (ksu_tp_marker_reg_count() == 1) {
--        // while other tracepoint first added, mark all processes
--        ksu_mark_all_process();
--    }
--    ksu_tp_marker_inc_reg_count();
--    ksu_tp_marker_unlock(&flags);
--    return 0;
--}
--
--static int syscall_unregfunc_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
--{
--    unsigned long flags;
--    ksu_tp_marker_lock(&flags);
--    ksu_tp_marker_dec_reg_count();
--    if (ksu_tp_marker_reg_count() <= 0) {
--        // while no tracepoint left, unmark all processes
--        ksu_unmark_all_process();
--    } else if (ksu_tp_marker_reg_count() == 1) {
--        // while just our tracepoint left, unmark disallowed processes
--        ksu_mark_running_process_locked();
--    }
--    ksu_tp_marker_unlock(&flags);
--    return 0;
--}
--
--static struct kretprobe *syscall_regfunc_rp = NULL;
--static struct kretprobe *syscall_unregfunc_rp = NULL;
--#endif
--
--#ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
--// sys_enter handler: redirect hooked syscalls to the dispatcher
--static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
--{
--#if defined(__x86_64__)
--    if (unlikely(in_compat_syscall()))
--#elif defined(__aarch64__) || defined(__riscv)
--    if (unlikely(is_compat_task()))
--#endif
--        return;
--
--    if (ksu_dispatcher_nr < 0)
--        return;
--
--    if (ksu_has_syscall_hook(id)) {
--        struct pt_regs *current_regs = task_pt_regs(current);
--
--#if defined(__x86_64__)
--        // Stash the original syscall number in ax.
--        // We use ax because it currently just holds -ENOSYS and is safe to overwrite.
--        current_regs->ax = id;
--        current_regs->orig_ax = ksu_dispatcher_nr;
--#elif defined(__aarch64__)
--        PT_REGS_ORIG_SYSCALL(current_regs) = id;
--        current_regs->syscallno = ksu_dispatcher_nr;
--#elif defined(__riscv)
--        /* orig_a0 retains argument zero; a0 is the -ENOSYS return slot. */
--        ksu_riscv_redirect_syscall(current_regs, id, ksu_dispatcher_nr);
--#endif
--    }
--}
--#endif
--
--void __init ksu_syscall_hook_manager_init(void)
--{
--    int ret;
--    pr_info("hook_manager: ksu_hook_manager_init called\n");
--
--#ifdef CONFIG_KRETPROBES
--    syscall_regfunc_rp = init_kretprobe("syscall_regfunc", syscall_regfunc_handler);
--    syscall_unregfunc_rp = init_kretprobe("syscall_unregfunc", syscall_unregfunc_handler);
--#endif
--
--    // Register syscall hooks via dispatcher
--    ksu_register_syscall_hook(__NR_setresuid, ksu_hook_setresuid);
--    ksu_register_syscall_hook(__NR_execve, ksu_hook_execve);
--    ksu_register_syscall_hook(__NR_execveat, ksu_hook_execveat);
--    ksu_register_syscall_hook(__NR_newfstatat, ksu_hook_newfstatat);
--    ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
--
--#ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
--    ret = register_trace_prio_sys_enter(ksu_sys_enter_handler, NULL, INT_MIN);
--#ifndef CONFIG_KRETPROBES
--    ksu_mark_running_process_locked();
--#endif
--    if (ret) {
--        pr_err("hook_manager: failed to register sys_enter tracepoint: %d\n", ret);
--    } else {
--        pr_info("hook_manager: sys_enter tracepoint registered\n");
--    }
--#endif
--
--    ksu_setuid_hook_init();
--    ksu_sucompat_init();
--}
--
--void __exit ksu_syscall_hook_manager_exit(void)
--{
--    pr_info("hook_manager: ksu_hook_manager_exit called\n");
--#ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
--    unregister_trace_sys_enter(ksu_sys_enter_handler, NULL);
--    tracepoint_synchronize_unregister();
--    pr_info("hook_manager: sys_enter tracepoint unregistered\n");
--#endif
--
--#ifdef CONFIG_KRETPROBES
--    destroy_kretprobe(&syscall_regfunc_rp);
--    destroy_kretprobe(&syscall_unregfunc_rp);
--#endif
--
--    ksu_unregister_syscall_hook(__NR_setresuid);
--    ksu_unregister_syscall_hook(__NR_execve);
--    ksu_unregister_syscall_hook(__NR_execveat);
--    ksu_unregister_syscall_hook(__NR_newfstatat);
--    ksu_unregister_syscall_hook(__NR_faccessat);
--
--    ksu_syscall_hook_exit();
--
--    ksu_sucompat_exit();
--    ksu_setuid_hook_exit();
--}
-diff --git a/kernel/hook/syscall_hook_manager.h b/kernel/hook/syscall_hook_manager.h
-deleted file mode 100644
-index 47fb055..0000000
---- a/kernel/hook/syscall_hook_manager.h
-+++ /dev/null
-@@ -1,10 +0,0 @@
--#ifndef __KSU_H_HOOK_MANAGER
--#define __KSU_H_HOOK_MANAGER
--
--#include <asm/ptrace.h>
--
--// Hook manager initialization and cleanup
--void ksu_syscall_hook_manager_init(void);
--void ksu_syscall_hook_manager_exit(void);
--
--#endif
-diff --git a/kernel/hook/tp_marker.c b/kernel/hook/tp_marker.c
-deleted file mode 100644
-index 61935e3..0000000
---- a/kernel/hook/tp_marker.c
-+++ /dev/null
-@@ -1,162 +0,0 @@
--#include "hook/tp_marker.h"
--
--#include "linux/cred.h"
--#include <linux/spinlock.h>
--#include <linux/version.h>
--#include <linux/sched/signal.h>
--#include <linux/sched/task.h>
--
--#include "policy/allowlist.h"
--#include "selinux/selinux.h"
--
--// Tracepoint registration count management
--// == 1: just us
--// >  1: someone else is also using syscall tracepoint e.g. ftrace
--static int tracepoint_reg_count = 0;
--static DEFINE_SPINLOCK(tracepoint_reg_lock);
--
--int ksu_tp_marker_reg_count(void)
--{
--    return tracepoint_reg_count;
--}
--
--void ksu_tp_marker_lock(unsigned long *flags)
--{
--    spin_lock_irqsave(&tracepoint_reg_lock, *flags);
--}
--
--void ksu_tp_marker_unlock(unsigned long *flags)
--{
--    spin_unlock_irqrestore(&tracepoint_reg_lock, *flags);
--}
--
--void ksu_tp_marker_inc_reg_count(void)
--{
--    tracepoint_reg_count++;
--}
--
--void ksu_tp_marker_dec_reg_count(void)
--{
--    tracepoint_reg_count--;
--}
--
--void ksu_clear_task_tracepoint_flag_if_needed(struct task_struct *t)
--{
--    unsigned long flags;
--    spin_lock_irqsave(&tracepoint_reg_lock, flags);
--    if (tracepoint_reg_count <= 1) {
--        ksu_clear_task_tracepoint_flag(t);
--    }
--    spin_unlock_irqrestore(&tracepoint_reg_lock, flags);
--}
--
--// Process marking management
--static void handle_process_mark(bool mark)
--{
--    struct task_struct *p, *t;
--    read_lock(&tasklist_lock);
--    for_each_process_thread (p, t) {
--        if (mark)
--            ksu_set_task_tracepoint_flag(t);
--        else
--            ksu_clear_task_tracepoint_flag(t);
--    }
--    read_unlock(&tasklist_lock);
--}
--
--void ksu_mark_all_process(void)
--{
--    handle_process_mark(true);
--}
--
--void ksu_unmark_all_process(void)
--{
--    handle_process_mark(false);
--}
--
--void ksu_mark_running_process_locked(void)
--{
--    struct task_struct *p, *t;
--    read_lock(&tasklist_lock);
--    for_each_process_thread (p, t) {
--        if (t->pid != 1 && !t->mm) {
--            // skip kernel threads, but always allow pid 1
--            continue;
--        }
--        int uid = task_uid(t).val;
--        const struct cred *cred = get_task_cred(t);
--        bool ksu_root_process = uid == 0 && is_task_ksu_domain(cred);
--        bool is_zygote_process = is_zygote(cred);
--        bool is_shell = uid == 2000;
--        // before boot completed, we shall mark init for marking zygote
--        bool is_init = t->pid == 1;
--        if (ksu_root_process || is_zygote_process || is_shell || is_init || ksu_is_allow_uid(uid)) {
--            ksu_set_task_tracepoint_flag(t);
--        } else {
--            ksu_clear_task_tracepoint_flag(t);
--        }
--        put_cred(cred);
--    }
--    read_unlock(&tasklist_lock);
--}
--
--void ksu_mark_running_process(void)
--{
--    unsigned long flags;
--    spin_lock_irqsave(&tracepoint_reg_lock, flags);
--    if (tracepoint_reg_count <= 1) {
--        ksu_mark_running_process_locked();
--    }
--    spin_unlock_irqrestore(&tracepoint_reg_lock, flags);
--}
--
--// Get task mark status
--// Returns: 1 if marked, 0 if not marked, -ESRCH if task not found
--int ksu_get_task_mark(pid_t pid)
--{
--    struct task_struct *task;
--    int marked = -ESRCH;
--
--    rcu_read_lock();
--    task = find_task_by_vpid(pid);
--    if (task) {
--        get_task_struct(task);
--        rcu_read_unlock();
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
--        marked = test_task_syscall_work(task, SYSCALL_TRACEPOINT) ? 1 : 0;
--#else
--        marked = test_tsk_thread_flag(task, TIF_SYSCALL_TRACEPOINT) ? 1 : 0;
--#endif
--        put_task_struct(task);
--    } else {
--        rcu_read_unlock();
--    }
--
--    return marked;
--}
--
--// Set task mark status
--// Returns: 0 on success, -ESRCH if task not found
--int ksu_set_task_mark(pid_t pid, bool mark)
--{
--    struct task_struct *task;
--    int ret = -ESRCH;
--
--    rcu_read_lock();
--    task = find_task_by_vpid(pid);
--    if (task) {
--        get_task_struct(task);
--        rcu_read_unlock();
--        if (mark) {
--            ksu_set_task_tracepoint_flag(task);
--        } else {
--            ksu_clear_task_tracepoint_flag(task);
--        }
--        put_task_struct(task);
--        ret = 0;
--    } else {
--        rcu_read_unlock();
--    }
--
--    return ret;
--}
-diff --git a/kernel/hook/tp_marker.h b/kernel/hook/tp_marker.h
-deleted file mode 100644
-index c4e3691..0000000
---- a/kernel/hook/tp_marker.h
-+++ /dev/null
-@@ -1,47 +0,0 @@
--#ifndef __KSU_H_TP_MARKER
--#define __KSU_H_TP_MARKER
--
--#include <linux/version.h>
--#include <linux/sched.h>
--#include <linux/thread_info.h>
--
--// Process marking for tracepoint
--void ksu_mark_all_process(void);
--void ksu_unmark_all_process(void);
--void ksu_mark_running_process(void);
--
--// Per-task mark operations
--int ksu_get_task_mark(pid_t pid);
--int ksu_set_task_mark(pid_t pid, bool mark);
--
--static inline void ksu_set_task_tracepoint_flag(struct task_struct *t)
--{
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
--    set_task_syscall_work(t, SYSCALL_TRACEPOINT);
--#else
--    set_tsk_thread_flag(t, TIF_SYSCALL_TRACEPOINT);
--#endif
--}
--
--static inline void ksu_clear_task_tracepoint_flag(struct task_struct *t)
--{
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
--    clear_task_syscall_work(t, SYSCALL_TRACEPOINT);
--#else
--    clear_tsk_thread_flag(t, TIF_SYSCALL_TRACEPOINT);
--#endif
--}
--
--void ksu_clear_task_tracepoint_flag_if_needed(struct task_struct *t);
--
--// Used by syscall_hook_manager kretprobe handlers
--void ksu_mark_running_process_locked(void);
--
--// Tracepoint registration count management (for kretprobe handlers)
--int ksu_tp_marker_reg_count(void);
--void ksu_tp_marker_lock(unsigned long *flags);
--void ksu_tp_marker_unlock(unsigned long *flags);
--void ksu_tp_marker_inc_reg_count(void);
--void ksu_tp_marker_dec_reg_count(void);
--
--#endif
-diff --git a/kernel/hook/x86_64/syscall_hook.c b/kernel/hook/x86_64/syscall_hook.c
-deleted file mode 100644
-index b875f06..0000000
---- a/kernel/hook/x86_64/syscall_hook.c
-+++ /dev/null
-@@ -1,396 +0,0 @@
--#ifdef __x86_64__
--
--#include "../syscall_hook.h"
--
--#include <linux/kallsyms.h>
--#include <linux/mutex.h>
--#include <linux/nospec.h>
--#include <asm/cacheflush.h>
--#include "infra/symbol_resolver.h"
--#include "../patch_memory.h"
--#include "arch.h"
--#include "klog.h" // IWYU pragma: keep
--
--sys_call_ptr_t *ksu_syscall_table = NULL;
--int ksu_dispatcher_nr = -1;
--
--#ifndef __NR_syscalls
--#define __NR_syscalls (__NR_syscall_max + 1)
--#endif
--
--// Hook registration table — read with READ_ONCE from tracepoint/dispatcher
--// context, written with WRITE_ONCE from init/exit context.
--static ksu_syscall_hook_fn syscall_hooks[__NR_syscalls];
--
--// Track all hooked syscall entries for restoration.
--// Protected by hooked_entries_lock.
--struct syscall_hook_entry {
--    int nr;
--    sys_call_ptr_t orig;
--};
--
--static DEFINE_MUTEX(hooked_entries_lock);
--static struct syscall_hook_entry hooked_entries[16];
--static int hooked_count = 0;
--
--static int patch_syscall_table(int nr, sys_call_ptr_t fn)
--{
--    if (ksu_syscall_table == NULL)
--        return -ENOENT;
--    if (nr < 0 || nr >= __NR_syscalls)
--        return -EINVAL;
--
--    pr_info("patch syscall %d, 0x%lx -> 0x%lx\n", nr, (unsigned long)READ_ONCE(ksu_syscall_table[nr]),
--            (unsigned long)fn);
--
--    if (ksu_patch_text(&ksu_syscall_table[nr], &fn, sizeof(fn), KSU_PATCH_TEXT_FLUSH_DCACHE)) {
--        pr_err("patch syscall %d failed\n", nr);
--        return -EIO;
--    }
--
--    return 0;
--}
--
--// Direct syscall table patching: overwrite syscall_table[nr] with fn,
--// save original to *old, and record for restoration at module exit.
--void ksu_syscall_table_hook(int nr, sys_call_ptr_t fn, sys_call_ptr_t *old)
--{
--    if (ksu_syscall_table == NULL)
--        return;
--    if (nr < 0 || nr >= __NR_syscalls) {
--        pr_info("invalid nr: %d\n", nr);
--        return;
--    }
--
--    mutex_lock(&hooked_entries_lock);
--
--    sys_call_ptr_t orig = READ_ONCE(ksu_syscall_table[nr]);
--    if (old)
--        *old = orig;
--
--    // Record for later restoration
--    int i;
--    bool found = false;
--    for (i = 0; i < hooked_count; i++) {
--        if (hooked_entries[i].nr == nr) {
--            found = true;
--            break;
--        }
--    }
--    if (!found) {
--        if (hooked_count < ARRAY_SIZE(hooked_entries)) {
--            hooked_entries[hooked_count].nr = nr;
--            hooked_entries[hooked_count].orig = orig;
--            hooked_count++;
--        } else {
--            pr_warn("hooked_entries full, cannot track syscall %d for restoration\n", nr);
--        }
--    }
--
--    patch_syscall_table(nr, fn);
--
--    mutex_unlock(&hooked_entries_lock);
--}
--
--// Restore syscall_table[nr] to its original value and remove from tracking list.
--void ksu_syscall_table_unhook(int nr)
--{
--    int i;
--
--    if (ksu_syscall_table == NULL)
--        return;
--    if (nr < 0 || nr >= __NR_syscalls)
--        return;
--
--    mutex_lock(&hooked_entries_lock);
--
--    for (i = 0; i < hooked_count; i++) {
--        if (hooked_entries[i].nr == nr) {
--            patch_syscall_table(nr, hooked_entries[i].orig);
--            // Remove entry by swapping with last
--            hooked_entries[i] = hooked_entries[--hooked_count];
--            mutex_unlock(&hooked_entries_lock);
--            pr_info("unhooked syscall %d\n", nr);
--            return;
--        }
--    }
--
--    mutex_unlock(&hooked_entries_lock);
--    pr_warn("syscall %d not found in hooked entries\n", nr);
--}
--
--static int ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
--{
--    unsigned long ni_syscall;
--    int i, count = 0;
--
--    if (!ksu_syscall_table || max_slots <= 0)
--        return 0;
--
--    ni_syscall = (unsigned long)ksu_resolve_symbol_for_functable_hook("__x64_sys_ni_syscall");
--
--    pr_info("sys_ni_syscall: 0x%lx\n", ni_syscall);
--
--    if (!ni_syscall)
--        return 0;
--
--    for (i = 0; i < __NR_syscalls && count < max_slots; i++) {
--        if ((unsigned long)ksu_syscall_table[i] == ni_syscall) {
--            out_slots[count++] = i;
--            pr_info("ni_syscall %d: %d\n", count, i);
--        }
--    }
--
--    return count;
--}
--
--// Unified dispatcher: reads original NR from orig_ax, dispatches to handler.
--// Validates that orig_ax matches our dispatcher slot (i.e. we redirected it),
--// otherwise it's a spurious call — return -ENOSYS.
--static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
--{
--    if (regs->orig_ax != ksu_dispatcher_nr)
--        return -ENOSYS;
--
--    // On x86_64, orig_ax was overwritten by our tracepoint to route here.
--    // The original syscall number passed by userspace is still sitting untouched in ax.
--    int orig_nr = (int)regs->ax;
--
--    if (regs->orig_ax == orig_nr)
--        return -ENOSYS;
--
--    // Restore registers to original state before dispatching
--    ((struct pt_regs *)regs)->orig_ax = orig_nr;
--
--    if (likely(orig_nr >= 0 && orig_nr < __NR_syscalls)) {
--        ksu_syscall_hook_fn fn = READ_ONCE(syscall_hooks[orig_nr]);
--        if (likely(fn))
--            return fn(orig_nr, regs);
--    }
--
--    return -ENOSYS;
--}
--
--// Register a handler into the dispatcher's routing table.
--// Does not modify the syscall table — the dispatcher slot is shared by all hooks.
--int ksu_register_syscall_hook(int nr, ksu_syscall_hook_fn fn)
--{
--    if (nr < 0 || nr >= __NR_syscalls)
--        return -EINVAL;
--    if (READ_ONCE(syscall_hooks[nr])) {
--        pr_warn("syscall hook for nr=%d already registered, skip\n", nr);
--        return -EEXIST;
--    }
--    WRITE_ONCE(syscall_hooks[nr], fn);
--    pr_info("registered syscall hook for nr=%d\n", nr);
--    return 0;
--}
--
--// Remove a handler from the dispatcher's routing table.
--// The syscall table is not touched — only the dispatcher stops routing this nr.
--void ksu_unregister_syscall_hook(int nr)
--{
--    if (nr < 0 || nr >= __NR_syscalls)
--        return;
--    WRITE_ONCE(syscall_hooks[nr], NULL);
--    pr_info("unregistered syscall hook for nr=%d\n", nr);
--}
--
--bool ksu_has_syscall_hook(int nr)
--{
--    if (nr < 0 || nr >= __NR_syscalls)
--        return false;
--    return READ_ONCE(syscall_hooks[nr]) != NULL;
--}
--
--// https://github.com/torvalds/linux/commit/1e3ad78334a69b36e107232e337f9d693dcc9df2
--// harden syscall table was introduced in 6.9, but it was backported to almost
--// all of GKI kernel except 5.10
--#ifdef CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER
--static void *x64_sys_call_patch_addr;
--static char x64_sys_call_patch_orig_insn[14];
--
--static long my_x64_sys_call(const struct pt_regs *regs, unsigned int nr)
--{
--    return ksu_syscall_table[nr](regs);
--}
--
--// Kernels without x64_sys_call may also miss this commit (both landed in 6.9
--// and were backported to GKI branches later), e.g. avd 13-5.15 and
--// avd 14-6.1.23, so the syscall nr rewritten by the sys_enter tracepoint is
--// never re-read:
--// https://github.com/torvalds/linux/commit/fb13b11d53875e28e7fbf0c26b288e4ea676aa9f
--// Patch the whole do_syscall_64 instead when x64_sys_call is not available.
--// Limited to < 6.7: since 6.7 do_syscall_64 returns bool (SYSRET vs IRET),
--// which this replacement does not implement.
--#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0)
--static void *do_syscall_64_patch_addr;
--static char do_syscall_64_orig_insn[14];
--
--static long (*syscall_enter_from_user_mode_fn)(struct pt_regs *regs, long syscall);
--static void (*syscall_exit_to_user_mode_fn)(struct pt_regs *regs);
--
--static __always_inline bool my_do_syscall_x64(struct pt_regs *regs, int nr)
--{
--    /*
--	 * Convert negative numbers to very high and thus out of range
--	 * numbers for comparisons.
--	 */
--    unsigned int unr = nr;
--
--    if (likely(unr < NR_syscalls)) {
--        unr = array_index_nospec(unr, NR_syscalls);
--        regs->ax = ksu_syscall_table[unr](regs);
--        return true;
--    }
--    return false;
--}
--
--static void __nocfi my_do_syscall_64(struct pt_regs *regs, int nr)
--{
--    nr = syscall_enter_from_user_mode_fn(regs, nr);
--    // Pick up the tracepoint's nr rewrite unless the syscall is skipped (-1, e.g. seccomp)
--    if (nr != -1)
--        nr = syscall_get_nr(current, regs);
--
--    // AVD doesn't have x32 support after A13, we can ignore do_syscall_x32
--
--    if (!my_do_syscall_x64(regs, nr) && nr != -1) {
--        /* Invalid system call, but still a system call. */
--        regs->ax = -ENOSYS;
--    }
--
--    syscall_exit_to_user_mode_fn(regs);
--}
--#endif
--#endif
--
--static void patch_abs_jump(const char *sym, void **patch_addr, void *target, char backup[14])
--{
--    *patch_addr = (void *)find_kernel_symbol_exact(sym);
--    pr_info("%s=0x%lx\n", sym, (unsigned long)*patch_addr);
--    if (*patch_addr) {
--        pr_info("patching %s\n", sym);
--        // skip endbr64
--        static const char endbr64_insn[] = {
--            // clang-format off
--            0xf3, 0x0f, 0x1e, 0xfa
--            // clang-format on
--        };
--        if (memcmp((void *)*patch_addr, endbr64_insn, sizeof(endbr64_insn)) == 0) {
--            pr_info("%s: skip endbr64\n", sym);
--            *patch_addr = (void *)((char *)(*patch_addr) + 4);
--        }
--        // clang-format off
--        char buf[] = {
--            // jmp *(%rip) = addr
--            0xff, 0x25, 0x00, 0x00, 0x00, 0x00,
--            // addr: .quad 0
--            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
--        };
--        // clang-format on
--        *((void **)(buf + 6)) = target;
--        memcpy(backup, *patch_addr, sizeof(buf));
--        int ret = ksu_patch_text(*patch_addr, buf, sizeof(buf), KSU_PATCH_TEXT_FLUSH_ICACHE);
--        if (ret) {
--            pr_err("patch %s err: %d\n", sym, ret);
--            *patch_addr = NULL;
--        }
--    }
--}
--
--void __init __nocfi ksu_syscall_hook_init(void)
--{
--    int ni_slot;
--
--    memset(syscall_hooks, 0, sizeof(syscall_hooks));
--
--    ksu_syscall_table = (sys_call_ptr_t *)ksu_resolve_symbol_for_functable_hook("sys_call_table");
--    pr_info("sys_call_table=0x%lx\n", (unsigned long)ksu_syscall_table);
--
--    if (!ksu_syscall_table)
--        return;
--
--#ifdef CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER
--    patch_abs_jump("x64_sys_call", &x64_sys_call_patch_addr, my_x64_sys_call, x64_sys_call_patch_orig_insn);
--#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0) && !defined(CONFIG_X86_X32_ABI)
--    // Before 5.16 always patch do_syscall_64 as well: such a kernel may have
--    // x64_sys_call backported without fb13b11d.
--    if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0) || !x64_sys_call_patch_addr) {
--        syscall_enter_from_user_mode_fn = find_kernel_symbol_exact("syscall_enter_from_user_mode");
--        syscall_exit_to_user_mode_fn = find_kernel_symbol_exact("syscall_exit_to_user_mode");
--        pr_info("syscall_enter_from_user_mode: 0x%lx, syscall_exit_to_user_mode: 0x%lx\n",
--                (unsigned long)syscall_enter_from_user_mode_fn, (unsigned long)syscall_exit_to_user_mode_fn);
--        if (syscall_enter_from_user_mode_fn && syscall_exit_to_user_mode_fn) {
--            patch_abs_jump("do_syscall_64", &do_syscall_64_patch_addr, my_do_syscall_64, do_syscall_64_orig_insn);
--        }
--    }
--#endif
--#endif
--
--    // Find one ni_syscall slot for the dispatcher
--    if (ksu_find_ni_syscall_slots(&ni_slot, 1) < 1) {
--        pr_err("failed to find ni_syscall slot for dispatcher\n");
--        return;
--    }
--
--    ksu_dispatcher_nr = ni_slot;
--    ksu_syscall_table_hook(ksu_dispatcher_nr, (sys_call_ptr_t)ksu_syscall_dispatcher, NULL);
--    pr_info("dispatcher installed at slot %d\n", ksu_dispatcher_nr);
--}
--
--void __exit ksu_syscall_hook_exit(void)
--{
--    int i;
--
--#ifdef CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER
--    int ret;
--    if (x64_sys_call_patch_addr) {
--        ret = ksu_patch_text((void *)x64_sys_call_patch_addr, x64_sys_call_patch_orig_insn,
--                             sizeof(x64_sys_call_patch_orig_insn), KSU_PATCH_TEXT_FLUSH_ICACHE);
--        if (ret) {
--            pr_err("restore x64_sys_call err: %d\n", ret);
--        }
--    }
--
--#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0) && !defined(CONFIG_X86_X32_ABI)
--    if (do_syscall_64_patch_addr) {
--        ret = ksu_patch_text((void *)do_syscall_64_patch_addr, do_syscall_64_orig_insn, sizeof(do_syscall_64_orig_insn),
--                             KSU_PATCH_TEXT_FLUSH_ICACHE);
--        if (ret) {
--            pr_err("restore x64_sys_call err: %d\n", ret);
--        }
--    }
--#endif
--#endif
--
--    if (!ksu_syscall_table)
--        goto clear_state;
--
--    // First, restore all patched syscall table entries while the dispatcher
--    // and hook table are still intact, so in-flight syscalls see valid state.
--    mutex_lock(&hooked_entries_lock);
--    for (i = 0; i < hooked_count; i++) {
--        int nr = hooked_entries[i].nr;
--        sys_call_ptr_t orig = hooked_entries[i].orig;
--
--        pr_info("restore syscall %d to 0x%lx\n", nr, (unsigned long)orig);
--        if (ksu_patch_text(&ksu_syscall_table[nr], &orig, sizeof(orig), KSU_PATCH_TEXT_FLUSH_DCACHE)) {
--            pr_err("restore syscall %d failed\n", nr);
--        }
--    }
--    hooked_count = 0;
--    mutex_unlock(&hooked_entries_lock);
--
--clear_state:
--    // Now that the syscall table is restored, clear internal state.
--    // At this point the tracepoint is already unregistered and synchronized
--    // (done by ksu_syscall_hook_manager_exit before calling us), so no new
--    // dispatches will occur.
--    memset(syscall_hooks, 0, sizeof(syscall_hooks));
--    ksu_dispatcher_nr = -1;
--
--    pr_info("all syscall hooks restored\n");
--}
--
--#endif /* __x86_64__ */
 diff --git a/kernel/include/ksu.h b/kernel/include/ksu.h
 index 91ff02f..7e3136c 100644
 --- a/kernel/include/ksu.h
@@ -5132,10 +2948,17 @@ index 0aa3c5f..5f81fe2 100644
      return !__ksu_is_allow_uid(uid);
  #else
 diff --git a/kernel/policy/app_profile.c b/kernel/policy/app_profile.c
-index 01f13a2..2ad8868 100644
+index 01f13a2..11fdbc5 100644
 --- a/kernel/policy/app_profile.c
 +++ b/kernel/policy/app_profile.c
-@@ -19,7 +19,6 @@
+@@ -1,6 +1,3 @@
+-#include "hook/patch_memory.h"
+-#include "infra/symbol_resolver.h"
+-#include "linux/kallsyms.h"
+ #include <linux/capability.h>
+ #include <linux/cred.h>
+ #include <linux/sched.h>
+@@ -19,7 +16,6 @@
  #include "klog.h" // IWYU pragma: keep
  #include "selinux/selinux.h"
  #include "infra/su_mount_ns.h"
@@ -5143,7 +2966,44 @@ index 01f13a2..2ad8868 100644
  
  #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
  static struct group_info root_groups = { .usage = REFCOUNT_INIT(2) };
-@@ -128,8 +127,6 @@ int escape_with_root_profile(void)
+@@ -68,18 +64,7 @@ void setup_groups(struct root_profile *profile, struct cred *cred)
+ 
+ void seccomp_filter_release(struct task_struct *tsk);
+ 
+-// https://cs.android.com/android/_/android/kernel/common/+/5346453405bf12d7ed6003f45dd47b71744fe1be
+-// Some 15-6.6 kernel have this backport while others don't have, e.g. Pixel 10
+-// See also:
+-// https://github.com/tiann/KernelSU/issues/3629
+-#define NEED_BACKPORT_COMPAT                                                                                           \
+-    LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
+-
+-#if NEED_BACKPORT_COMPAT
+-static bool has_call_to_spin_lock = false;
+-#endif
+-
+-static void disable_seccomp(void)
++void disable_seccomp(void)
+ {
+     struct task_struct *fake;
+ 
+@@ -106,15 +91,9 @@ static void disable_seccomp(void)
+     atomic_set(&current->seccomp.filter_count, 0);
+     spin_unlock_irq(&current->sighand->siglock);
+ 
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+     // https://github.com/torvalds/linux/commit/bfafe5efa9754ebc991750da0bcca2a6694f3ed3#diff-45eb79a57536d8eccfc1436932f093eb5c0b60d9361c39edb46581ad313e8987R576-R577
+     fake->flags |= PF_EXITING;
+-#elif NEED_BACKPORT_COMPAT
+-    if (has_call_to_spin_lock) {
+-        fake->flags |= PF_EXITING;
+-    } else {
+-        fake->sighand = NULL;
+-    }
+ #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+     // https://github.com/torvalds/linux/commit/0d8315dddd2899f519fe1ca3d4d5cdaf44ea421e#diff-45eb79a57536d8eccfc1436932f093eb5c0b60d9361c39edb46581ad313e8987R556-R558
+     fake->sighand = NULL;
+@@ -128,8 +107,6 @@ int escape_with_root_profile(void)
  {
      int ret = 0;
      struct cred *cred;
@@ -5152,7 +3012,7 @@ index 01f13a2..2ad8868 100644
      struct root_profile *profile = NULL;
      struct user_struct *new_user;
  
-@@ -139,11 +136,6 @@ int escape_with_root_profile(void)
+@@ -139,11 +116,6 @@ int escape_with_root_profile(void)
          return -ENOMEM;
      }
  
@@ -5164,7 +3024,7 @@ index 01f13a2..2ad8868 100644
      if (test_thread_flag(TIF_KSU_DISABLE_ESCAPE_WITH_ROOT)) {
          pr_warn("TIF_KSU_DISABLE_ESCAPE_WITH_ROOT found, don't escape!\n");
          goto out_abort_creds;
-@@ -193,7 +185,11 @@ int escape_with_root_profile(void)
+@@ -193,7 +165,11 @@ int escape_with_root_profile(void)
      }
  #endif
  
@@ -5177,7 +3037,15 @@ index 01f13a2..2ad8868 100644
      memcpy(&cred->cap_permitted, &profile->capabilities.effective, sizeof(cred->cap_permitted));
      memcpy(&cred->cap_bset, &profile->capabilities.effective, sizeof(cred->cap_bset));
      if (profile->uid != 0) {
-@@ -212,10 +208,6 @@ int escape_with_root_profile(void)
+@@ -206,16 +182,13 @@ int escape_with_root_profile(void)
+ 
+     commit_creds(cred);
+ 
+-    disable_seccomp();
++    if (likely(test_thread_flag(TIF_SECCOMP)))
++        disable_seccomp();
+ 
+     if (profile->flags & FLAG_KSU_NO_NEW_PRIVS) {
          set_thread_flag(TIF_KSU_DISABLE_ESCAPE_WITH_ROOT);
      }
  
@@ -5188,7 +3056,7 @@ index 01f13a2..2ad8868 100644
      setup_mount_ns(profile->namespaces);
      ksu_put_root_profile(profile);
      return 0;
-@@ -227,16 +219,18 @@ out_abort_creds:
+@@ -227,31 +200,16 @@ out_abort_creds:
      return ret;
  }
  
@@ -5204,23 +3072,46 @@ index 01f13a2..2ad8868 100644
  
      setup_selinux(KERNEL_SU_CONTEXT, cred);
      commit_creds(cred);
-+
+-}
+ 
+-void __init ksu_app_profile_init(void)
+-{
+-#if NEED_BACKPORT_COMPAT
+-    unsigned long size = 0;
+-    int ret;
+-    void *raw_spin_lock_irq_sym = find_kernel_symbol_exact("_raw_spin_lock_irq");
+-    void *seccomp_filter_release_sym = find_kernel_symbol_exact("seccomp_filter_release");
+-    ret = kallsyms_lookup_size_offset(seccomp_filter_release_sym, &size, NULL);
+-    if (!ret || !size) {
+-        pr_err("failed to get size of seccomp_filter_release: %d, use 128\n", ret);
+-        size = 128;
+-    }
+-    has_call_to_spin_lock = scan_call_to(seccomp_filter_release_sym, size, raw_spin_lock_irq_sym) != NULL;
+-    pr_info("seccomp_filter_release has_call_to_spin_lock = %d\n", has_call_to_spin_lock);
+-#endif
 +    return 0;
  }
- 
- void __init ksu_app_profile_init(void)
 diff --git a/kernel/policy/app_profile.h b/kernel/policy/app_profile.h
-index 4776099..63f7f94 100644
+index 4776099..93c930f 100644
 --- a/kernel/policy/app_profile.h
 +++ b/kernel/policy/app_profile.h
-@@ -9,7 +9,7 @@
+@@ -2,16 +2,13 @@
+ #define __KSU_H_APP_PROFILE
+ 
+ #include "uapi/app_profile.h"
+-#include "linux/init.h"
+ 
+ #define TIF_KSU_DISABLE_ESCAPE_WITH_ROOT 63
+ 
  // Escalate current process to root with the appropriate profile
  int escape_with_root_profile(void);
  
 -void escape_to_root_for_init(void);
+-
+-void __init ksu_app_profile_init(void);
 +int escape_to_root_for_init(void);
  
- void __init ksu_app_profile_init(void);
+ void escape_to_root_for_cmd_su(uid_t target_uid, pid_t target_pid);
  
 diff --git a/kernel/policy/feature.h b/kernel/policy/feature.h
 index e393607..50d1891 100644
@@ -5426,10 +3317,21 @@ index 2932a18..9e70ef5 100644
      // retry forced features which failed at second stage
      ksu_feature_apply_forced();
 diff --git a/kernel/runtime/ksud.h b/kernel/runtime/ksud.h
-index 09384de..941e63b 100644
+index 09384de..941bb2b 100644
 --- a/kernel/runtime/ksud.h
 +++ b/kernel/runtime/ksud.h
-@@ -8,8 +8,41 @@
+@@ -2,14 +2,52 @@
+ #define __KSU_H_KSUD
+ 
+ #include <asm/syscall.h>
++#include <linux/compat.h>
++#include <linux/err.h>
++#include <linux/uaccess.h>
++
++struct filename;
+ 
+ #define KSUD_PATH "/data/adb/ksud"
+ 
  void ksu_ksud_init();
  void ksu_ksud_exit();
  
@@ -5475,7 +3377,7 @@ index 09384de..941e63b 100644
 +                             struct user_arg_ptr *envp, int *flags);
  #endif
 diff --git a/kernel/runtime/ksud_integration.c b/kernel/runtime/ksud_integration.c
-index 2c1aae2..3345d68 100644
+index 2c1aae2..72fa424 100644
 --- a/kernel/runtime/ksud_integration.c
 +++ b/kernel/runtime/ksud_integration.c
 @@ -11,7 +11,6 @@
@@ -5571,16 +3473,13 @@ index 2c1aae2..3345d68 100644
          goto fail;
  
      buf[buf_len - 1] = '\0';
-@@ -149,44 +112,61 @@ fail:
+@@ -149,44 +112,58 @@ fail:
      return false;
  }
  
 -void ksu_handle_execveat_ksud(const char *path, struct user_arg_ptr *argv)
-+extern int ksu_handle_execveat_init(struct filename *filename, struct user_arg_ptr *argv_user, struct user_arg_ptr *envp_user);
-+
 +// IMPORTANT NOTE: the call from execve_handler_pre WON'T provided correct value for envp and flags in GKI version
-+int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr,
-+                             struct user_arg_ptr *argv,
++int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr, struct user_arg_ptr *argv,
 +                             struct user_arg_ptr *envp, int *flags)
  {
 +    struct filename *filename;
@@ -5612,9 +3511,8 @@ index 2c1aae2..3345d68 100644
 +        return 0;
 +
 +    filename = *filename_ptr;
-+    if (IS_ERR(filename)) {
++    if (IS_ERR(filename))
 +        return 0;
-+    }
 +
 +    if (static_branch_unlikely(&is_init_second_stage_not_executed)) {
 +        // https://cs.android.com/android/platform/superproject/+/android-16.0.0_r2:system/core/init/main.cpp;l=77
@@ -5629,7 +3527,7 @@ index 2c1aae2..3345d68 100644
 +                setup_ksu_cred();
 +                // after apply_kernelsu_rules, so that selinux_hide has its sepolicy backup
 +                ksu_feature_apply_forced();
-+                // Nova: not earlier, a blocked module failing to load in first stage
++                // Not earlier: a blocked module failing to load in first stage
 +                // init is fatal, ksuinit uses modules.blocklist for that instead.
 +                ksu_module_blacklist_apply();
 +                static_branch_disable(&is_init_second_stage_not_executed);
@@ -5649,7 +3547,8 @@ index 2c1aae2..3345d68 100644
 +        if (unlikely(!memcmp(filename->name, app_process, sizeof(app_process) - 1) && argv)) {
 +            char buf[16];
 +            if (check_argv(*argv, 1, "-Xzygote", buf, sizeof(buf))) {
-+                pr_info("exec zygote, /data prepared, second_stage: %d\n", !static_key_enabled(&is_init_second_stage_not_executed));
++                pr_info("exec zygote, /data prepared, second_stage: %d\n",
++                        !static_key_enabled(&is_init_second_stage_not_executed));
 +                ksu_preinit_release();
 +                on_post_fs_data();
 +                static_branch_disable(&is_first_zygote);
@@ -5661,7 +3560,7 @@ index 2c1aae2..3345d68 100644
  }
  
  static ssize_t (*orig_read)(struct file *, char __user *, size_t, loff_t *);
-@@ -446,13 +426,16 @@ static void ksu_install_rc_hook(struct file *file)
+@@ -446,13 +423,16 @@ static void ksu_install_rc_hook(struct file *file)
          return;
      }
      rc_hooked = true;
@@ -5680,16 +3579,16 @@ index 2c1aae2..3345d68 100644
      pr_info("read init.rc, comm: %s, rc_count: %zu, module_rc: %zu\n", current->comm, ksu_rc_len, module_rc_len);
  
      // Now we need to proxy the read and modify the result!
-@@ -471,7 +454,7 @@ static void ksu_install_rc_hook(struct file *file)
+@@ -471,7 +451,7 @@ static void ksu_install_rc_hook(struct file *file)
      file->f_op = &fops_proxy;
  }
  
 -static void ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr)
-+void ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr)
++void ksu_handle_sys_read(unsigned int fd)
  {
      struct file *file = fget(fd);
      if (!file) {
-@@ -498,23 +481,25 @@ int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *v
+@@ -498,23 +478,25 @@ int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *v
  {
      if (*type == EV_KEY && *code == KEY_VOLUMEDOWN) {
          int val = *value;
@@ -5721,7 +3620,7 @@ index 2c1aae2..3345d68 100644
          }
      }
  
-@@ -534,12 +519,11 @@ bool ksu_is_safe_mode()
+@@ -534,12 +516,11 @@ bool ksu_is_safe_mode()
          return true;
      }
  
@@ -5738,7 +3637,7 @@ index 2c1aae2..3345d68 100644
  
      pr_info("volumedown_pressed_count: %d\n", volumedown_pressed_count);
      if (is_volumedown_enough(volumedown_pressed_count)) {
-@@ -552,66 +536,13 @@ bool ksu_is_safe_mode()
+@@ -552,66 +533,13 @@ bool ksu_is_safe_mode()
      return false;
  }
  
@@ -5767,7 +3666,8 @@ index 2c1aae2..3345d68 100644
 -}
 -
 -void ksu_execve_hook_ksud(const struct pt_regs *regs)
--{
++void ksu_handle_vfs_fstat(int fd, loff_t *kstat_size_ptr)
+ {
 -    const char __user *filename_user = (const char __user *)PT_REGS_SYSCALL_PARM1(regs);
 -    const char __user *const __user *argv_user = (const char __user *const __user *)PT_REGS_PARM2(regs);
 -
@@ -5784,8 +3684,7 @@ index 2c1aae2..3345d68 100644
 -
 -static long (*orig_sys_read)(const struct pt_regs *regs);
 -static long ksu_sys_read(const struct pt_regs *regs)
-+void ksu_handle_vfs_fstat(int fd, loff_t *kstat_size_ptr)
- {
+-{
 -    unsigned int fd = PT_REGS_SYSCALL_PARM1(regs);
 -    char __user **buf_ptr = (char __user **)&PT_REGS_PARM2(regs);
 -    size_t *count_ptr = (size_t *)&PT_REGS_PARM3(regs);
@@ -5809,7 +3708,7 @@ index 2c1aae2..3345d68 100644
      if (file) {
          if (is_init_rc(file)) {
              pr_info("stat init.rc");
-@@ -621,84 +552,20 @@ static long ksu_sys_fstat(const struct pt_regs *regs)
+@@ -621,84 +549,20 @@ static long ksu_sys_fstat(const struct pt_regs *regs)
          fput(file);
      }
  
@@ -5830,10 +3729,7 @@ index 2c1aae2..3345d68 100644
 -        } else {
 -            pr_err("read statbuf 0x%lx failed", (unsigned long)st_size_ptr);
 -        }
-+        extra = ksu_rc_len + module_rc_len;
-+        *kstat_size_ptr = orig_size + extra;
-+        pr_info("adding rc len: %lld -> %lld (static=%zu module=%zu)", orig_size, *kstat_size_ptr, ksu_rc_len, module_rc_len);
-     }
+-    }
 -
 -    return ret;
 -}
@@ -5868,7 +3764,10 @@ index 2c1aae2..3345d68 100644
 -    static bool input_hook_stopped = false;
 -    if (input_hook_stopped) {
 -        return;
--    }
++        extra = ksu_rc_len + module_rc_len;
++        *kstat_size_ptr = orig_size + extra;
++        pr_info("adding rc len: %lld -> %lld (static=%zu module=%zu)", orig_size, *kstat_size_ptr, ksu_rc_len, module_rc_len);
+     }
 -    input_hook_stopped = true;
 -    schedule_work(&stop_input_hook_work);
  }
@@ -5966,10 +3865,10 @@ index fe4cfd6..090c9c1 100644
      goto out_unlock;
  
 diff --git a/kernel/selinux/selinux.c b/kernel/selinux/selinux.c
-index e5dcc4d..4f05d22 100644
+index e5dcc4d..72084b6 100644
 --- a/kernel/selinux/selinux.c
 +++ b/kernel/selinux/selinux.c
-@@ -234,3 +234,92 @@ void escape_to_root_for_adb_root(void)
+@@ -234,3 +234,93 @@ void escape_to_root_for_adb_root(void)
      }
      commit_creds(cred);
  }
@@ -5988,7 +3887,7 @@ index e5dcc4d..4f05d22 100644
 +static inline void susfs_set_sid(const char *secctx_name, u32 *out_sid)
 +{
 +    int err;
-+
++    
 +    if (!secctx_name || !out_sid) {
 +        pr_err("secctx_name || out_sid is NULL\n");
 +        return;
@@ -6020,7 +3919,7 @@ index e5dcc4d..4f05d22 100644
 +{
 +    u32 out_sid = 0;
 +    int err;
-+
++    
 +    if (!secctx_name) {
 +        pr_err("secctx_name is NULL\n");
 +        return 0;
@@ -6062,6 +3961,7 @@ index e5dcc4d..4f05d22 100644
 +    susfs_set_sid(KERNEL_INIT_DOMAIN, &susfs_init_sid);
 +    susfs_set_sid(KERNEL_PRIV_APP_DOMAIN, &susfs_priv_app_sid);
 +}
++
 diff --git a/kernel/selinux/selinux.h b/kernel/selinux/selinux.h
 index 3aa6a3f..1815c74 100644
 --- a/kernel/selinux/selinux.h
@@ -6298,7 +4198,7 @@ index 635ec01..c7b28b8 100644
  int ksu_sulog_emit_grant_root(int retval, __u32 uid, __u32 euid, gfp_t gfp);
  
 diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
-index 5f582fa..b57c1f7 100644
+index 5f582fa..d473abd 100644
 --- a/kernel/supercall/dispatch.c
 +++ b/kernel/supercall/dispatch.c
 @@ -9,6 +9,8 @@
@@ -6474,7 +4374,7 @@ index 5f582fa..b57c1f7 100644
 +int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg)
 +{
 +    if (magic1 != KSU_INSTALL_MAGIC1) {
-+        return -EINVAL;
++        return -EINVAL; 
 +    }
 +
 +    // If magic2 is susfs and current process is root
